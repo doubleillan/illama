@@ -7,6 +7,10 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class Installer {
+    static string Extended(string path) {
+        if (path.StartsWith(@"\\?\")) return path;
+        return path.StartsWith(@"\\") ? @"\\?\UNC\"+path.Substring(2) : @"\\?\"+path;
+    }
     internal static string Extract(string destination) {
         string root = Path.GetFullPath(destination);
         if (Directory.Exists(root) && Directory.GetFileSystemEntries(root).Length != 0)
@@ -18,9 +22,9 @@ internal static class Installer {
                 string target = Path.GetFullPath(Path.Combine(root, item.FullName.Replace('/', Path.DirectorySeparatorChar)));
                 if (!target.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                     throw new Exception("Unsafe archive entry.");
-                if (item.FullName.EndsWith("/")) { Directory.CreateDirectory(target); continue; }
-                Directory.CreateDirectory(Path.GetDirectoryName(target));
-                item.ExtractToFile(target, false);
+                if (item.FullName.EndsWith("/")) { Directory.CreateDirectory(Extended(target)); continue; }
+                Directory.CreateDirectory(Extended(Path.GetDirectoryName(target)));
+                item.ExtractToFile(Extended(target), false);
             }
         }
         return root;
