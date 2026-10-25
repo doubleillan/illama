@@ -4,16 +4,18 @@
 
 ## Windows 새 설치
 
-[GitHub Releases](https://github.com/doubleillan/illama/releases)의 `illama-2026.10.25.1-windows-x64-sm120-setup.exe`를 내려받아 실행합니다.
-기본 경로는 `%USERPROFILE%\AI\illama-20261025`입니다. 기존 설치 폴더를 덮어쓰지 않습니다.
-설치 완료 후 새 폴더의 **illama 실행.cmd**를 실행합니다.
+[GitHub Releases](https://github.com/doubleillan/illama/releases)의 `illama-2026.10.25.2-windows-x64-sm120-setup.exe`를 내려받아 실행합니다.
+기본 경로는 `%USERPROFILE%\AI\illama`입니다. 같은 경로에 완전한 새 배포본을 설치합니다.
+설치 완료 후 이 폴더의 **illama 실행.cmd**를 실행합니다.
 
 - 대상: Windows x64, AVX2 CPU, NVIDIA RTX 50 시리즈(CUDA compute capability 12.0).
 - Python 3.11.9, 필수 Python 패키지 및 CUDA 라이브러리를 포함합니다. NVIDIA 드라이버는 별도로 필요합니다.
-- 설치기에서 기존 `%USERPROFILE%\AI\illama`를 선택하면 이 PC의 연결·모델 설정을 가져옵니다. `dist/connection-data` 형태도 인식합니다.
+- 기존 설치가 있으면 연결·모델 설정을 유지합니다. `dist/connection-data` 형태도 인식합니다.
+- 교체되는 프로그램 파일과 설정은 `connection-data/updates/full-날짜/files`에 백업합니다. 모델 경로를 유지하도록 기존 폴더 이름은 바꾸지 않습니다.
+- 실행 중인 illama가 있으면 설치를 중단합니다. 파일 설치·실행환경 검사 실패 시 기존 파일을 복원합니다.
 - 모델·Engram·MTP·토크나이저 파일은 복사하거나 이동하지 않습니다. 기존 경로를 사용합니다.
 - 대화 기록은 기존 `LLM/ollama_mobile_data`를 참조하며, 가져오기 없는 새 설치는 `chat-data`를 사용합니다.
-- 기존 서버를 자동 종료하지 않습니다. 포트가 겹치므로 새 버전 실행 전 이전 버전을 직접 종료하십시오.
+- 설치 전에 기존 illama 서버를 직접 종료하십시오. 설치기가 서버를 자동 종료하지는 않습니다.
 - 기존 자동 시작 항목은 바꾸지 않습니다. 새 버전 확인 후 관리화면에서 자동 시작을 다시 등록하십시오.
 - 새 GPU 커널 설정은 기본 OFF입니다. 실제 모델 성능 향상은 아직 측정하지 않았습니다.
 

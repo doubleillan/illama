@@ -68,22 +68,22 @@ internal static class Installer {
 internal sealed class SetupForm:Form {
     TextBox target=new TextBox(),previous=new TextBox();CheckBox migrate=new CheckBox();Button install=new Button();Label status=new Label();bool busy=false;
     public SetupForm() {
-        Text="illama 2026.10.25.1 새 설치";Width=700;Height=380;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
-        var info=new Label {Left=20,Top=16,Width=640,Height=65,Text="Windows x64 · NVIDIA RTX 50 시리즈(컴퓨트 기능 12.0)\nPython과 필수 패키지를 포함합니다. NVIDIA 드라이버는 필요합니다.\n기존 설치를 덮어쓰거나 서버를 종료하지 않습니다. 모델은 이동하지 않습니다."};Controls.Add(info);
-        Controls.Add(new Label {Left=20,Top=90,Width=200,Text="새 설치 폴더"});
-        target.SetBounds(20,113,550,25);target.Text=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"AI","illama-20261025");Controls.Add(target);
+        Text="illama 2026.10.25.2 설치";Width=700;Height=380;FormBorderStyle=FormBorderStyle.FixedDialog;MaximizeBox=false;StartPosition=FormStartPosition.CenterScreen;
+        var info=new Label {Left=20,Top=16,Width=640,Height=65,Text="Windows x64 · NVIDIA RTX 50 시리즈(컴퓨트 기능 12.0)\n기존 프로그램은 백업하고 illama 경로에 새 배포본을 설치합니다.\n모델 파일과 경로는 유지합니다. 설치 전 실행 중인 illama를 닫으십시오."};Controls.Add(info);
+        Controls.Add(new Label {Left=20,Top=90,Width=200,Text="설치 폴더"});
+        target.SetBounds(20,113,550,25);target.Text=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"AI","illama");Controls.Add(target);
         Button choose=new Button {Left=580,Top=111,Width=80,Text="선택"};choose.Click+=(s,e)=>Browse(target);Controls.Add(choose);
-        migrate.SetBounds(20,157,640,25);migrate.Text="기존 PC 연결·모델 설정 가져오기 (모델과 대화는 기존 경로 참조)";Controls.Add(migrate);
+        migrate.SetBounds(20,157,640,25);migrate.Text="기존 PC 연결·모델 설정 유지/가져오기 (모델과 대화는 기존 경로 참조)";Controls.Add(migrate);
         previous.SetBounds(20,187,550,25);previous.Text=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),"AI","illama");Controls.Add(previous);
+        migrate.Checked=Directory.Exists(previous.Text);
         Button oldChoose=new Button {Left=580,Top=185,Width=80,Text="선택"};oldChoose.Click+=(s,e)=>Browse(previous);Controls.Add(oldChoose);
-        status.SetBounds(20,232,640,48);status.Text="기존 폴더와 별개의 빈 폴더를 선택하십시오. 설치 후 직접 실행합니다.";Controls.Add(status);
+        status.SetBounds(20,232,640,48);status.Text="기본 경로: AI\\illama. 교체되는 파일은 connection-data\\updates에 백업합니다.";Controls.Add(status);
         install.SetBounds(480,287,180,35);install.Text="새로 설치";install.Click+=async(s,e)=>await DoInstall();Controls.Add(install);
         FormClosing+=(s,e)=>{if(busy)e.Cancel=true;};
     }
     void Browse(TextBox box) {using(var d=new FolderBrowserDialog()){d.SelectedPath=box.Text;if(d.ShowDialog(this)==DialogResult.OK)box.Text=d.SelectedPath;}}
     async Task DoInstall() {
         string destination=target.Text;string old=migrate.Checked?previous.Text:null;
-        if (Directory.Exists(destination)&&Directory.GetFileSystemEntries(destination).Length!=0) {MessageBox.Show("대상 폴더에 파일이 있습니다. 기존 설치와 다른 빈 폴더를 선택하십시오.");return;}
         install.Enabled=false;target.Enabled=false;previous.Enabled=false;migrate.Enabled=false;busy=true;
         status.Text="패키지 압축 해제·해시 검사·파일 설치 중입니다. 잠시 기다리십시오.";
         string temp=Path.Combine(Path.GetTempPath(),"illama-setup-"+Guid.NewGuid().ToString("N"));

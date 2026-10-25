@@ -1,6 +1,6 @@
-"""Install a complete release into a new directory. Never stop services or move weights."""
+"""Install a complete release in illama; preserve model paths and back up replaced files."""
 from pathlib import Path
-import argparse,datetime,hashlib,json,os,shutil,subprocess,sys
+import argparse,datetime,hashlib,json,os,shutil,subprocess,sys,tempfile
 
 def digest(path):
  with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
@@ -20,7 +20,7 @@ def existing_data(root):
  raise RuntimeError('Existing connections.json was not found in the selected installation.')
 
 def migrate_settings(old,root):
- old=old.resolve();source=existing_data(old);dest=root/'connection-data';dest.mkdir()
+ old=old.resolve();source=existing_data(old);dest=root/'connection-data';dest.mkdir(exist_ok=True)
  config=json.loads((source/'connections.json').read_text(encoding='utf-8-sig'))
  if not isinstance(config,dict) or set(config.get('profiles',{}))!={'front','back'}:raise RuntimeError('Invalid existing PC settings.')
  for profile in config['profiles'].values():
@@ -42,6 +42,7 @@ def migrate_settings(old,root):
  old_rules=source/'model-locations.json'
  if old_rules.is_file():locations=json.loads(old_rules.read_text(encoding='utf-8-sig')).get('locations',[])
  for folder,label in [(old/'models','previous-install'),(old.parent/'Strata/model-data','legacy-strata'),(old.parent/'kllama.cpp/models','legacy-kllama'),(old.parent/'llama.cpp/models','legacy-llama')]:
+  if folder==root/'models':continue
   if folder.is_dir():locations.append({'old':str(folder),'new':'models/'+label})
  if locations:
   (dest/'model-locations.json').write_text(json.dumps({'locations':locations},ensure_ascii=False,indent=2),encoding='utf-8');copied.append('model-locations.json')
@@ -52,38 +53,103 @@ def migrate_settings(old,root):
   chat=Path(previous.get('chat_data') or chat)
  return copied,chat
 
+def active_processes(root):
+ if os.name!='nt':return []
+ code="$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); @(Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'python|illama|ds41_cluster' } | Select-Object ProcessId,ExecutablePath,CommandLine) | ConvertTo-Json -Compress"
+ run=subprocess.run(['powershell','-NoProfile','-Command',code],capture_output=True,encoding='utf-8',errors='replace',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),check=True)
+ rows=json.loads(run.stdout) if run.stdout.strip() else []
+ if isinstance(rows,dict):rows=[rows]
+ needle=str(root).lower();active=[]
+ for row in rows or []:
+  if row['ProcessId']==os.getpid():continue
+  if needle in (row.get('ExecutablePath') or '').lower() or needle in (row.get('CommandLine') or '').lower():active.append(row['ProcessId'])
+ return active
+
+def is_installation(root):
+ return any((root/rel).is_file() for rel in ['illama.py','tools/v41/cluster/pc_connect.py','dist/client/pc_connect.py'])
+
+def put(source,target):
+ """Replace directory entries atomically, without modifying another hard link's contents."""
+ target.parent.mkdir(parents=True,exist_ok=True)
+ fd,name=tempfile.mkstemp(prefix='.illama-install-',dir=target.parent);os.close(fd)
+ temporary=Path(name)
+ try:shutil.copy2(source,temporary);os.replace(temporary,target)
+ finally:temporary.unlink(missing_ok=True)
+
 def install(bundle,root,old=None):
  bundle=bundle.resolve();root=root.expanduser().resolve()
  manifest=verify(bundle)
- if root.exists() and any(root.iterdir()):raise RuntimeError('The destination is not empty. Choose a NEW installation folder: '+str(root))
+ occupied=root.exists() and any(root.iterdir())
+ if occupied and not is_installation(root):raise RuntimeError('The destination is not empty and is not an illama installation: '+str(root))
  if root==Path(root.anchor) or root.is_relative_to(bundle):raise RuntimeError('Unsafe installation destination.')
+ if occupied and old is None:
+  try:existing_data(root);old=root
+  except RuntimeError:pass
  if old:
   old=old.expanduser().resolve()
-  if root.is_relative_to(old) or old.is_relative_to(root):raise RuntimeError('New and old installation folders must be separate.')
+  if old!=root and (root.is_relative_to(old) or old.is_relative_to(root)):raise RuntimeError('Installation folders must not be nested.')
   existing_data(old)
+  # Validate imported settings before modifying program files.
+  settings=json.loads((existing_data(old)/'connections.json').read_text(encoding='utf-8-sig'))
+  if not isinstance(settings,dict) or set(settings.get('profiles',{}))!={'front','back'}:raise RuntimeError('Invalid existing PC settings.')
  root.parent.mkdir(parents=True,exist_ok=True)
  required=sum((bundle/'app'/rel).stat().st_size for rel in manifest['files'])
- if shutil.disk_usage(root.parent).free<required+512*1024**2:raise RuntimeError('Not enough free space for the application.')
- root.mkdir(exist_ok=True)
- # A failed attempt is retained for diagnosis. No deletion, process termination or rollback of user files.
+ backup_bytes=sum((root/rel).stat().st_size for rel in manifest['files'] if (root/rel).is_file()) if occupied else 0
+ if shutil.disk_usage(root.parent).free<required+backup_bytes+512*1024**2:raise RuntimeError('Not enough free space for the application and backup.')
+ # Resolve all paths before any application change. The payload never owns model/user data directories.
  for rel in manifest['files']:
-  source=bundle/'app'/rel;target=root/rel;target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,target)
-  if digest(target)!=manifest['files'][rel]:raise RuntimeError('Installed hash mismatch: '+rel)
+  target=(root/rel).resolve()
+  if not target.is_relative_to(root) or Path(rel).parts[0] in {'models','connection-data','chat-data'}:raise RuntimeError('Unsafe application path: '+rel)
+ if occupied:
+  active=active_processes(root)
+  if active:raise RuntimeError('Close illama on this PC before installing. Active PIDs: '+str(active))
+ root.mkdir(exist_ok=True)
+ backup=root/'connection-data/updates'/('full-'+datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')) if occupied else None
+ configs={root/'runtime-config.json',root/'installation-receipt.json',root/'connection-data/connections.json',root/'connection-data/model-locations.json'}
+ configs.update((root/'connection-data/native-profiles').glob('*.json'))
+ if old:configs.update(root/'connection-data/native-profiles'/p.name for p in (existing_data(old)/'native-profiles').glob('*.json'))
+ for target in configs:
+  if not target.resolve().is_relative_to(root):raise RuntimeError('Unsafe configuration path: '+str(target))
+ overwritten={};new_files=[];changed=[]
+ for target in [*(root/rel for rel in manifest['files']),*configs]:
+  if target.exists():
+   if backup:
+    saved=backup/'files'/target.relative_to(root);saved.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(target,saved)
+    if digest(saved)!=digest(target):raise RuntimeError('Backup hash mismatch: '+str(target))
+    overwritten[target]=saved
+  else:new_files.append(target)
  copied=[];chat=root/'chat-data'
- if old:copied,chat=migrate_settings(old,root)
- (root/'runtime-config.json').write_text(json.dumps({'chat_data':str(chat)},ensure_ascii=False,indent=2),encoding='utf-8')
+ try:
+  for rel in manifest['files']:
+   target=root/rel;changed.append(target);put(bundle/'app'/rel,target)
+   if digest(target)!=manifest['files'][rel]:raise RuntimeError('Installed hash mismatch: '+rel)
+  if old:copied,chat=migrate_settings(old,root)
+  elif (root/'runtime-config.json').is_file():chat=Path(json.loads((root/'runtime-config.json').read_text(encoding='utf-8-sig')).get('chat_data') or chat)
+  (root/'runtime-config.json').write_text(json.dumps({'chat_data':str(chat)},ensure_ascii=False,indent=2),encoding='utf-8')
+  preflight=check_runtime(root)
+ except Exception:
+  # Undo only exact application/configuration files recorded above, never scan or delete model files.
+  if backup:
+   for target,saved in overwritten.items():put(saved,target)
+  for target in new_files:
+   if target.is_file() and target.resolve().is_relative_to(root):target.unlink()
+  raise
+ receipt={'version':manifest['version'],'installed_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'root':str(root),
+  'engine_sha256':manifest['engine_sha256'],'backup':str(backup) if backup else None,'settings_from':str(old) if old else None,'settings_copied':copied,'chat_data':str(chat),
+  'runtime_preflight':preflight,'model_files_moved':False,'server_started':False,'remote_installation_verified':False,'real_model_inference_tested':False}
+ (root/'installation-receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
+ if backup:(backup/'receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
+ return receipt
+
+def check_runtime(root):
  # The portable launcher always uses the included interpreter and its ABI-matched packages.
  python=root/'runtime/python/python.exe'
  proc=subprocess.run([str(python),'-B',str(root/'packaging/check_runtime.py')],cwd=root,capture_output=True,encoding='utf-8',errors='replace',creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
  if proc.returncode:raise RuntimeError('Runtime preflight failed: '+proc.stdout[-2000:]+proc.stderr[-2000:])
- receipt={'version':manifest['version'],'installed_at':datetime.datetime.now(datetime.timezone.utc).isoformat(),'root':str(root),
-  'engine_sha256':manifest['engine_sha256'],'settings_from':str(old) if old else None,'settings_copied':copied,'chat_data':str(chat),
-  'runtime_preflight':json.loads(proc.stdout),'model_files_moved':False,'server_started':False,'remote_installation_verified':False,'real_model_inference_tested':False}
- (root/'installation-receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2),encoding='utf-8')
- return receipt
+ return json.loads(proc.stdout)
 
 def main():
- p=argparse.ArgumentParser();p.add_argument('--bundle',type=Path,default=Path(__file__).resolve().parent);p.add_argument('--root',type=Path);p.add_argument('--migrate',type=Path);p.add_argument('--verify-only',action='store_true');a=p.parse_args()
+ p=argparse.ArgumentParser();p.add_argument('--bundle',type=Path,default=Path(__file__).resolve().parent);p.add_argument('--root',type=Path,default=Path.home()/'AI/illama');p.add_argument('--migrate',type=Path);p.add_argument('--verify-only',action='store_true');a=p.parse_args()
  if a.verify_only:print(json.dumps({'verified':True,'version':verify(a.bundle)['version']}));return
  if not a.root:p.error('--root is required')
  print(json.dumps(install(a.bundle,a.root,a.migrate),ensure_ascii=False,indent=2))
