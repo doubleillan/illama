@@ -1,0 +1,20 @@
+#api-settings-dialog{box-sizing:border-box;width:min(680px,calc(100vw - 24px));max-height:90vh;overflow:auto;border:1px solid var(--line,#626674);border-radius:16px;padding:24px;background:var(--panel,#202229);color:var(--text,#eee);font-family:inherit}
+#api-settings-dialog::backdrop{background:#0009}
+#api-settings-dialog *{box-sizing:border-box}
+#api-settings-dialog .api-head{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:18px}
+#api-settings-dialog h2{font-size:21px;margin:0}
+#api-settings-dialog label{display:block;margin:12px 0;font-size:14px}
+#api-settings-dialog input:not([type=checkbox]),#api-settings-dialog select,#api-settings-dialog textarea{display:block;width:100%;min-width:0;border:1px solid var(--line,#6b6f7d);border-radius:7px;background:var(--bg,#15161b);color:inherit;padding:10px;margin-top:6px;font:inherit}
+#api-settings-dialog textarea{min-height:80px;resize:vertical}
+#api-settings-dialog .api-model-options{min-height:140px;font-family:monospace}
+#api-settings-dialog a{color:var(--accent,#8cbcff)}
+#api-settings-dialog [hidden]{display:none}
+#api-settings-dialog .api-row{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+#api-settings-dialog .api-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+#api-settings-dialog button{border:1px solid var(--line,#717585);background:var(--panel2,var(--bg,#30323d));color:inherit;border-radius:7px;padding:9px 13px;font:inherit;cursor:pointer}
+#api-settings-dialog button:disabled{opacity:.5;cursor:wait}
+#api-settings-dialog .api-help{font-size:12px;line-height:1.7;opacity:.8;overflow-wrap:anywhere}
+#api-settings-dialog .api-status{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;min-height:20px}
+#api-settings-dialog .api-status[data-error=true]{color:var(--danger,#ff9292)}
+@media(max-width:480px){#api-settings-dialog{padding:16px}#api-settings-dialog .api-row{grid-template-columns:1fr;gap:0}}
+#model-settings-dialog #api-settings-dialog.api-settings-embedded{width:100%;max-height:none;overflow:visible;border:0;border-radius:0;padding:0;background:transparent}

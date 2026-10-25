@@ -1,0 +1,8 @@
+.message-body .katex-display{overflow-x:auto;overflow-y:hidden;padding:8px 0;margin:.6em 0}
+.message-body .katex{font-size:1.13em;white-space:normal}
+.message-body pre{white-space:pre;overflow:auto;padding:12px;border-radius:10px;background:rgba(127,127,127,.09)}
+.message-body code{font-family:ui-monospace,monospace}
+.math-artifact{margin:14px 0;padding:10px;border:1px solid rgba(127,127,127,.3);border-radius:12px}
+.math-artifact img{display:block;width:100%;max-width:800px;height:auto;background:white;border-radius:7px}
+.math-artifact figcaption{font-weight:600;margin:7px 0}.math-artifact a{font-size:12px;color:inherit}
+.math-tool-trace{margin-top:12px;font-size:12px;opacity:.85}.math-tool-trace pre{max-height:220px;font-size:11px}

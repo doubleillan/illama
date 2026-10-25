@@ -1,0 +1,4 @@
+# Tokenizer only; native C++/CUDA performs inference. No PyTorch needed.
+transformers==5.20.2
+tokenizers==0.23.3
+jinja2==3.1.6
