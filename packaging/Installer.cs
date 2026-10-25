@@ -45,13 +45,20 @@ internal static class Installer {
         }
     }
     [STAThread] static int Main(string[] args) {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         Application.EnableVisualStyles();
         try {
             if (args.Length==1 && args[0].StartsWith("/extract=",StringComparison.OrdinalIgnoreCase)) {
                 Extract(args[0].Substring(9));return 0;
             }
             Application.Run(new SetupForm());return 0;
-        } catch (Exception e) { MessageBox.Show(e.Message,"illama 설치 오류",MessageBoxButtons.OK,MessageBoxIcon.Error);return 1; }
+        } catch (Exception e) {
+            if (args.Length>0 && args[0].StartsWith("/extract=",StringComparison.OrdinalIgnoreCase)) {
+                File.WriteAllText(Assembly.GetExecutingAssembly().Location+".extract-error.txt",e.ToString());
+            } else MessageBox.Show(e.Message,"illama 설치 오류",MessageBoxButtons.OK,MessageBoxIcon.Error);
+            return 1;
+        }
     }
 }
 internal sealed class SetupForm:Form {
