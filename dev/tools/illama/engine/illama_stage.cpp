@@ -352,7 +352,8 @@ public:
         const Address next = address(o_.next);
         const std::string & host = next.host;
         const int port = next.port;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o_.timeout);
+        const int connect_budget = std::max(o_.timeout, 1800);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(connect_budget);
         for (;;) {
             try { next_ = std::make_unique<Socket>(Socket::resumable_connect(host, port, o_.timeout, secret())); break; }
             catch (const net::NetworkError &) {
@@ -1309,7 +1310,7 @@ int host(const std::vector<Options> & rows, std::function<void()> ready = {}, bo
         threads.emplace_back([stage=stages[at].get()]{try{commands(*stage);}catch(const std::exception & e){std::fprintf(stderr,"local-loop coordinator: %s\n",e.what());std::_Exit(1);}});
     }
     bool cache_ready=!deferred_cache;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(o.timeout);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(o.timeout, 1800));
     for (size_t connected = initial; connected < stages.size();) {
         const auto left = std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now()).count();
         Socket prev = hub->accept((int) std::max<long long>(1, left));
@@ -1507,7 +1508,7 @@ void start_embedded_stages(const std::string & config) {
     std::vector<char*> argv;for(auto & word:words)argv.push_back(word.data());
     register_builtin_models();auto options=parse((int)argv.size(),argv.data());auto rows=rows_of(options);
     auto ready=std::make_shared<std::promise<void>>();auto future=ready->get_future();
-    std::thread([rows=std::move(rows),ready]{bool loaded=false;try{host(rows,[&]{loaded=true;ready->set_value();},true);}catch(...){if(!loaded)ready->set_exception(std::current_exception());else{std::fprintf(stderr,"embedded local stage stopped unexpectedly\n");std::_Exit(1);}}}).detach();
+    std::thread([rows=std::move(rows),ready]{bool loaded=false;try{host(rows,[&]{loaded=true;ready->set_value();},false);}catch(...){if(!loaded)ready->set_exception(std::current_exception());else{std::fprintf(stderr,"embedded local stage stopped unexpectedly\n");std::_Exit(1);}}}).detach();
     future.get();std::fprintf(stderr,"local-loop: this PC's stage rows share the sampler process\n");
 }
 

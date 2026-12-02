@@ -2816,13 +2816,15 @@ class Controller:
                     cancel.wait(.5)
                 return None
 
-            # The worker enters 'loading' after verifying the model digest. The common stage runner
-            # can load here immediately and connect once the listener is up. Legacy front sockets cannot retry.
-            phases = ('loading', 'listening') if cfg.get('stage-runner', True) else ('listening',)
-            peer = wait_for_peer(phases)
-            if peer is None: return
-            prepare = (lambda: wait_for_peer(('listening',))) if peer['runtime']['phase'] == 'loading' else None
-            self.run_front(cfg, digest, key, urlsplit(node['url']).hostname, peer['engine_port'], cancel, prepare_peers=prepare)
+            # With the common stage runner, front retries connect_next() until the remote listener is up,
+            # so launch local weight loading IMMEDIATELY in parallel with remote preparing/loading instead of waiting.
+            if cfg.get('stage-runner', True):
+                self.run_front(cfg, digest, key, urlsplit(node['url']).hostname, status['engine_port'], cancel,
+                               prepare_peers=(lambda: wait_for_peer(('listening',))))
+            else:
+                peer = wait_for_peer(('listening',))
+                if peer is None: return
+                self.run_front(cfg, digest, key, urlsplit(node['url']).hostname, peer['engine_port'], cancel)
         except Exception as exc:
             with self.guard:
                 if not cancel.is_set():
@@ -3020,7 +3022,13 @@ class Controller:
                 if self.back: self.back.close()
                 self.back_state = {'phase': 'loading', 'error': '', 'session': session['id']}
                 self.back = proc = Native(cfg, digest, key, 'back', w['bind'], w['engine_port'], self.data, lru_policy=self.saved.get('lru_policy'))
-            deadline = time.monotonic() + cfg['timeout']
+            if cfg.get('stage-runner', True):
+                # Start remote front loading immediately in parallel with local back weight loading;
+                # front's stage runner retries connect_next() until back opens its listener.
+                attempted = True
+                remote(node, 'front/start', {'session': session['id'], 'key': key, 'model_id': digest,
+                                             'shared': shared(cfg), 'draft-max': cfg.get('draft-max', 5), 'port': w['engine_port']})
+            deadline = time.monotonic() + max(cfg['timeout'], 1800)
             while not proc.listening.wait(.1):
                 if cancel.is_set(): return
                 if proc.proc.poll() is not None: raise Problem(proc.error())
@@ -3028,9 +3036,10 @@ class Controller:
             with self.guard:
                 if cancel.is_set(): return
                 self.back_state.update(phase='listening')
-            attempted = True
-            remote(node, 'front/start', {'session': session['id'], 'key': key, 'model_id': digest,
-                                         'shared': shared(cfg), 'draft-max': cfg.get('draft-max', 5), 'port': w['engine_port']})
+            if not attempted:
+                attempted = True
+                remote(node, 'front/start', {'session': session['id'], 'key': key, 'model_id': digest,
+                                             'shared': shared(cfg), 'draft-max': cfg.get('draft-max', 5), 'port': w['engine_port']})
             deadline, ready = time.monotonic() + 3600, False  # remote hash may read a large model once
             def network_warning(message):
                 with self.guard:
