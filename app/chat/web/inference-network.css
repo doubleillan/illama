@@ -1,0 +1,71 @@
+#nodes-dialog{--network-bg:var(--panel,#fff);--network-text:var(--text,#292733);--network-muted:var(--muted,#73717d);--network-line:var(--line,#e1dfe7);color:var(--network-text);background:var(--network-bg);width:min(820px,calc(100vw - 32px));max-height:90dvh;padding:26px;border:1px solid var(--network-line);border-radius:16px;overflow:auto}
+#nodes-dialog .dialog-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}#nodes-dialog h2{font-size:22px;margin:4px 0}#nodes-dialog .eyebrow{font-size:10px;letter-spacing:.15em;color:var(--accent,#74609e);margin:0}#nodes-dialog button{border:1px solid var(--network-line);border-radius:7px;padding:7px 11px;background:var(--bg,#fff);color:var(--network-text);font-size:12px;cursor:pointer}#nodes-dialog button:disabled{opacity:.4;cursor:default}#nodes-dialog [data-close]{font-size:24px;border:0;background:transparent}#nodes-dialog .node-row{border:1px solid var(--network-line);padding:18px;border-radius:10px;margin-bottom:16px}#nodes-dialog .node-row>strong{display:block;font-size:15px}#nodes-dialog small,#nodes-dialog .hint{font-size:11px;color:var(--network-muted);overflow-wrap:anywhere;line-height:1.8}#nodes-dialog .node-row>button{margin-right:6px}#nodes-dialog .illama-runtime{border-top:1px solid var(--network-line);margin-top:16px;padding-top:15px}#nodes-dialog .runtime-heading{display:flex;justify-content:space-between;gap:10px;margin-bottom:12px;align-items:center}#nodes-dialog .badge{border-radius:20px;font-size:11px;padding:4px 10px;background:var(--bg,#f1eef7);color:var(--network-muted)}#nodes-dialog .badge.escaped{color:var(--green,#276e4c)}#nodes-dialog label{display:flex;flex-direction:column;gap:7px;font-size:12px;margin:12px 0}#nodes-dialog input,#nodes-dialog select{width:100%;min-width:0;max-width:100%;border:1px solid var(--network-line);border-radius:7px;padding:10px;background:var(--bg,#fff);color:var(--network-text);font:inherit}#nodes-dialog .runtime-actions{display:flex;flex-wrap:wrap;gap:7px}#nodes-dialog .grid.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}#nodes-dialog #node-form{border-top:1px solid var(--network-line);padding-top:14px;margin-top:24px}#nodes-dialog .primary{background:var(--accent,#74609e);color:var(--sidebar,#fff);border:0}#nodes-dialog .error{padding:10px;border:1px solid var(--danger,#b64f4f);color:var(--danger,#a32d2d);background:transparent;overflow-wrap:anywhere;font-size:12px}#nodes-dialog::backdrop{background:#0c0c1899;backdrop-filter:blur(3px)}
+@media(max-width:600px){#nodes-dialog{padding:18px}#nodes-dialog .grid.two{grid-template-columns:1fr;gap:0}#nodes-dialog .node-row{padding:13px}#nodes-dialog .runtime-heading{flex-wrap:wrap}}
+
+/* Model assignments use one PC/API connection catalog and contextual editor. */
+#model-settings-dialog{width:min(900px,calc(100vw - 32px));max-height:min(880px,92dvh);padding:0;border:1px solid var(--line);border-radius:16px;background:var(--panel);color:var(--text);overflow:hidden}
+#model-settings-dialog[open]{display:flex;flex-direction:column}
+#model-settings-dialog .model-settings-head{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:22px 26px 18px;flex-shrink:0}
+#model-settings-dialog .model-settings-head h2{margin:0;font-size:20px;font-weight:600}
+#model-settings-dialog .model-settings-head p{margin:8px 0 0;color:var(--muted);font-size:12px;line-height:1.7}
+#model-settings-dialog .model-settings-head .icon-button{font-size:23px;flex-shrink:0}
+#model-settings-dialog .model-settings-tabs{display:flex;gap:5px;padding:0 26px;border-bottom:1px solid var(--line);flex-shrink:0}
+#model-settings-dialog .model-settings-tabs button{padding:12px 17px;border-bottom:2px solid transparent;color:var(--muted);font-size:13px;white-space:nowrap}
+#model-settings-dialog .model-settings-tabs button[aria-selected=true]{color:var(--accent);border-color:var(--accent);background:var(--panel2)}
+#model-settings-dialog .model-settings-tabs button:focus-visible{outline:2px solid var(--accent);outline-offset:-3px}
+#model-settings-dialog .model-settings-content{overflow:auto;min-height:0;padding:22px 26px 0;scrollbar-gutter:stable;overscroll-behavior:contain}
+#model-settings-dialog .model-settings-panel[hidden]{display:none}
+#model-settings-dialog .model-settings-panel{outline:none;min-width:0;padding-bottom:22px}
+#model-settings-dialog .model-settings-panel h3{margin:0 0 12px;font-size:15px;font-weight:500}
+#model-settings-dialog .settings-description{margin:0 0 18px;font-size:12px;color:var(--muted)}
+#model-settings-dialog .dialog-footer{background:var(--panel);margin:20px -26px -22px;padding:16px 26px;border-color:var(--line)}
+#model-settings-dialog .inference-route>[data-route-refresh]{display:block;margin:10px 0 0}
+#model-settings-dialog #nodes-dialog{width:auto;max-height:none;padding:0;border:0;border-radius:0;overflow:visible;background:transparent}
+#model-settings-dialog #nodes-dialog #node-form h3{margin-top:4px}
+#model-settings-dialog #models-fields .room-field{margin-bottom:20px}
+#model-settings-dialog .inline-error{margin-top:14px}
+#model-settings-dialog .model-settings-navigation{padding:0 26px;flex-shrink:0}
+#model-settings-dialog [data-settings-back]{color:var(--accent);font-size:13px;padding:0 0 14px}
+#model-settings-dialog .connection-toolbar{display:flex;align-items:flex-end;gap:14px;margin-bottom:20px}
+#model-settings-dialog .connection-toolbar .field{flex:1;min-width:0;margin:0}
+#model-settings-dialog .connection-toolbar button{flex-shrink:0;padding:10px 14px;border:1px solid var(--line);border-radius:8px}
+#model-settings-dialog #connection-kind-row{margin-bottom:20px}
+#model-settings-dialog #nodes-dialog[hidden],#model-settings-dialog #node-form[hidden],#model-settings-dialog #connection-api-editor[hidden]{display:none}
+#model-settings-dialog #nodes-dialog #node-form{border-top:0;margin-top:0;padding-top:0;margin-bottom:24px}
+@media(max-width:600px){#model-settings-dialog{width:calc(100vw - 16px);max-height:94dvh}#model-settings-dialog .model-settings-head{padding:18px 16px 14px}#model-settings-dialog .model-settings-head h2{font-size:18px}#model-settings-dialog .model-settings-tabs{padding:0 12px;gap:0}#model-settings-dialog .model-settings-tabs button{flex:1;padding:12px 8px;font-size:12px}#model-settings-dialog .model-settings-content{padding:18px 16px 0}#model-settings-dialog .dialog-footer{margin-left:-16px;margin-right:-16px;padding:14px 16px}#model-settings-dialog .form-grid{grid-template-columns:minmax(0,1fr)}}
+
+/* Loading labels must not set the width of the chat viewport. Higher specificity
+   keeps these shared rules effective with the chat page's later inline styles. */
+.app > .topbar {
+  min-width: 0;
+  grid-template-columns: 44px minmax(0, 1fr) minmax(0, auto) auto auto;
+}
+.app > .topbar > .status {
+  min-width: 0;
+  max-width: min(36vw, 24rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 600px) {
+  .app > .topbar {
+    height: auto;
+    min-height: 58px;
+    flex-shrink: 0;
+    grid-template-columns: 44px minmax(0, 1fr) auto auto;
+    grid-template-rows: auto 16px;
+    column-gap: 8px;
+    row-gap: 4px;
+  }
+  .app > .topbar > .icon-btn { grid-column: 1; grid-row: 1 / 3; }
+  .app > .topbar > .title-wrap { grid-column: 2; grid-row: 1; }
+  .app > .topbar > .manager-link { grid-column: 3; grid-row: 1; }
+  .app > .topbar > [data-inference-settings] { grid-column: 4; grid-row: 1; }
+  .app > .topbar > .status {
+    grid-column: 2 / -1;
+    grid-row: 2;
+    max-width: none;
+    width: 100%;
+    line-height: 16px;
+    text-align: left;
+  }
+}

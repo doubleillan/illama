@@ -1,53 +1,46 @@
 # illama
 
-통합 채팅, 모델·PC 관리화면, OpenAI 호환 API와 네이티브 추론 엔진을 묶은 개인용 프로젝트입니다.
+Windows 로컬 배치: 실행은 루트의 **illama 실행.cmd**, 모델은 `models/`, 연결 설정은 `connection-data/`입니다. 채팅 화면과 서버 코드는 `앱·서버/`, 네이티브 소스는 `추론엔진/`, 빌드·테스트·도구는 `개발/`, 완료된 로그는 `기록/`에 있습니다. 앱과 빌드는 각 폴더의 실제 경로를 사용합니다.
 
-## Windows 새 설치
+**일반 실행: `illama 실행.cmd`를 더블클릭하십시오.**
 
-[GitHub Releases](https://github.com/doubleillan/illama/releases)의 `illama-2026.10.25.2-windows-x64-sm120-setup.exe`를 내려받아 실행합니다.
-기본 경로는 `%USERPROFILE%\AI\illama`입니다. 같은 경로에 완전한 새 배포본을 설치합니다.
-설치 완료 후 이 폴더의 **illama 실행.cmd**를 실행합니다.
+- `1`: 관리자 화면 열기. 모델은 화면에서 실행할 때 적재합니다.
+- `2`: llm.py·캐릭터챗·Local Historia 앱 연결 켜기. 첫 메시지에서 모델을 적재합니다.
+- `3`: 설치·업데이트·빌드·진단용 `관리도구` 폴더 열기.
 
-- 대상: Windows x64, AVX2 CPU, NVIDIA RTX 50 시리즈(CUDA compute capability 12.0).
-- Python 3.11.9, 필수 Python 패키지 및 CUDA 라이브러리를 포함합니다. NVIDIA 드라이버는 별도로 필요합니다.
-- 기존 설치가 있으면 연결·모델 설정을 유지합니다. `dist/connection-data` 형태도 인식합니다.
-- 교체되는 프로그램 파일과 설정은 `connection-data/updates/full-날짜/files`에 백업합니다. 모델 경로를 유지하도록 기존 폴더 이름은 바꾸지 않습니다.
-- 실행 중인 illama가 있으면 설치를 중단합니다. 파일 설치·실행환경 검사 실패 시 기존 파일을 복원합니다.
-- 모델·Engram·MTP·토크나이저 파일은 복사하거나 이동하지 않습니다. 기존 경로를 사용합니다.
-- 대화 기록은 기존 `LLM/ollama_mobile_data`를 참조하며, 가져오기 없는 새 설치는 `chat-data`를 사용합니다.
-- 설치 전에 기존 illama 서버를 직접 종료하십시오. 설치기가 서버를 자동 종료하지는 않습니다.
-- 기존 자동 시작 항목은 바꾸지 않습니다. 새 버전 확인 후 관리화면에서 자동 시작을 다시 등록하십시오.
-- 새 GPU 커널 설정은 기본 OFF입니다. 실제 모델 성능 향상은 아직 측정하지 않았습니다.
+기존 실행 파일은 `관리도구/`에 보존했습니다.
 
-첫 화면: `http://127.0.0.1:8000/`. 기기별 모델 경로와 연결 허용 주소는 관리화면에서 확인하십시오.
-설치는 실제 모델 로드·생성 검증을 포함하지 않습니다. 설치기는 디지털 서명되지 않았습니다.
+Windows용 두 PC 분산 추론엔진입니다. Xolotl의 DeepSeek V4.1 연산을 기반으로
+레이어 분할, KV 증분 전송, Engram 캐시, 선택 프리픽스 저장과 추측 실행을 추가했습니다.
 
-## 소스 및 빌드
+- [한국어 사용법](tools/v41/cluster/README.ko.md)
+- [빌드·프로토콜 상세](tools/v41/cluster/README.md)
+- 실행 패키지: `dist/`
+- CPU 빌드: `관리도구\build-win.bat --backend cpu`
+- CUDA 빌드: `관리도구\build-win.bat --backend cuda`
+- 패키징: `python 개발/tools/v41/cluster/package_release.py`
+- [원본 Xolotl 설명과 출처](README.xolotl.md)
 
-`src/`, `include/`: 네이티브 엔진. `tools/v41/engine/`: 분산 엔진과 통합 실행 진입점.
-`deps/kllama/`: 수정된 llama.cpp 계열 모델·GGML 소스(프로젝트 내부 의존 코드).
-`chat/`, `tools/v41/cluster/`, `serve/`: 채팅·관리·API. `packaging/`: 새 설치기와 배포 도구.
+프로젝트 경로는 `C:\Users\yy200\AI\illama`입니다.
+빌드에 쓰는 고정 llama.cpp 소스는 `추론엔진/deps/`에 포함합니다.
+내부 C++ 타깃과 실행 파일 이름은 `ds41_cluster`를 유지합니다.
 
-Windows C++ Build Tools, CUDA 13.2, CMake, Ninja를 준비한 뒤:
+## 원격 작업기 시작
 
-```bat
-packaging\build-windows.cmd
-```
+양쪽 PC에서 최초 한 번 로그인 원격 대기를 설정하면 상대 PC의 작업기를 원격으로 켜고 끌 수 있습니다.
+관리 화면의 `연결된 PC → 원격 작업기 켜기/끄기`를 사용하십시오.
+원격 대기는 모델을 적재하지 않습니다. PC가 켜져 있고 Windows에 로그인되어 있어야 합니다.
+관리 화면과 메뉴를 닫아도 백그라운드 관리자는 유지됩니다.
 
-기본 GPU 아키텍처는 120입니다. 이 배포본은 다른 GPU용으로 검증되지 않았습니다.
-빌드 결과는 `build-release/illama.exe`입니다. 일반 GGUF는 `serve`, native expert/PLE는 `native --serve`,
-DeepSeek 분산 실행은 자체 cluster 경로를 사용합니다. 이 소스의 Strata/kllama 이름은 내부 경로·API 호환성을 위해 남아 있습니다.
+## PC 연결 화면
 
-새 설치 패키지는 `packaging/build_release.py`로 만듭니다. `--help`에 입력 경로가 있습니다.
-모델, 대화, API 키, 연결 인증키, 실행 로그, CUDA DLL 및 Python 실행 파일은 Git에 포함하지 않습니다.
+`illama 실행.cmd`에서 `1`을 선택하면 `http://127.0.0.1:19440/`에서 여러 PC를 등록하고
+뒤쪽 연산을 맡길 PC를 선택할 수 있습니다. [연결 사용법](개발/tools/v41/cluster/PC-CONNECTIONS.ko.md).
+현재 분산 실행은 앞쪽·뒤쪽 두 대의 DeepSeek 엔진입니다.
 
-## 검증 범위
 
-이번 CUDA 엔진: GPU 행렬 비교 30건, GDN 전이 검사 56건, GDN 회귀 0 failures, 합성 HTTP 4종 검증.
-실제 Qwen/DeepSeek TPS, 실제 MTP/DFlash, ASDASD 설치·두 PC 추론은 별도 검증 대상입니다.
-세부 내용: `docs/ILLAMA_COMMON_OPTIMIZATIONS.md`, `docs/ILLAMA_SPECIALIZED_KERNELS.md`.
+## Windows 로컬 빌드
 
-## 출처와 라이선스
+관리도구/build-win.bat은 개발/스크립트/build_native.py를 실행합니다. 기본 CUDA 빌드는 설치된 CUDA 13.2와 SM120 설정을 사용합니다. --jobs로 병렬 작업 수를 지정하고, --backend cpu로 CPU 캐시 검사 실행 파일을 빌드할 수 있습니다.
 
-Xolotl/Strata 및 llama.cpp를 기반으로 변경했습니다. 원래 MIT 저작권과 의존 라이선스를 유지합니다.
-기준 소스는 `release/provenance.json`, 배포 라이브러리 라이선스는 설치본의 `licenses/`에 있습니다.
+NVIDIA Windows 컴파일러의 한글 경로 문제를 처리하기 위해 모델과 사용자 설정을 제외한 빌드 입력을 영문 임시 폴더에 복사합니다. 결과는 개발/빌드/direct-cuda 또는 direct-cpu에 저장합니다. 실제 소스와 실행 경로는 앱·서버, 추론엔진, 개발 폴더를 사용합니다.

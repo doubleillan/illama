@@ -1,0 +1,228 @@
+﻿================================================================================
+[illama 소통창구]  (정리: 2026-10-28 KST)
+대상 경로: C:\Users\yy200\AI\illama
+정리 전 전문: ..\illama-reverse-setup\오류원인_및_해결방안_소통창구.before-cleanup-20261028.txt
+그 이전 전문(크래시 분석 원문): ..\illama-reverse-setup\backup-before-illama-engine\오류원인_및_해결방안_소통창구.before-cleanup.txt
+설계·진행 상세: docs\DISTRIBUTED_LAYERS_PLAN.md, 사용 안내: tools\v41\cluster\PC-CONNECTIONS.ko.md
+================================================================================
+
+1. 지금 상태
+--------------------------------------------------------------------------------
+- 실행 파일: build-illama-cuda\illama.exe 하나에 DeepSeek(ds41), llama.cpp 계열(illama serve), Strata 네이티브(illama native),
+  공통 단계 실행기(illama stage), 파일 자르기(illama slice)가 들어 있음.
+- 레이어 분할(P0~P4): 모든 llama.cpp 계열 모델을 레이어 배치 화면대로 여러 PC에 나눠 실행. 마지막 구간은 API를 제공하는 이 PC.
+  DeepSeek은 공통 단계 실행기가 기본("stage-runner": false면 예전 --role front/back).
+- 파일 섞기(키메라): 구간마다 다른 모델 파일 지정 가능. 시작 때는 경고만, 맞지 않으면 실행 중 오류.
+- 공통 값(split 21, capacity/context 1048576, batch 128, span 16, enc-skip true, speculation lookup)은 변경하지 않음.
+- 실제 모델로 분할을 확인한 적 없음(사용자 결정: 두 PC의 모델 파일이 달라 실제 모델 검증은 하지 않음). 모두 소형 고정 파일로 이 PC에서 확인.
+
+2. 남은 일 · 사용자 결정 대기
+--------------------------------------------------------------------------------
+- 두 PC 실제 연결 확인, asdasd 업데이트 묶음 전달: 사용자 "나중에". 2026-10-25 update10 이후 변경은 asdasd에 하나도 안 보냄.
+- DeepSeek을 레이어 배치대로 3대 이상: 계산은 3·4단계 확인됨. 연결 관리자의 DeepSeek 실행 흐름이 아직 앞/뒤 2대 구조라 미완.
+- Strata 네이티브 분할(--kind native): 보류. 이 엔진을 받는 소형 고정 파일이 없어 검증 불가. 실제 Flash-Next로 확인하려면 사용자 허락 필요.
+  Flash-Next 계열은 llama.cpp 경로(qwen4exp)로 분할·운영 경로 모두 확인됨.
+- 분할이 안 되는 경계(이유와 함께 실행 시작 때 거절): Gemma 4 KV 공유 레이어와 그 원천 사이, hy_v4 경계 1·3, hrm_text, 확산 모델 4종.
+- 시험 잔여 PID 5392, 38672: 2026-10-28 실제 명령·부모 종료·멈춘 로그 확인 후 해당 두 CPU 소형 시험 프로세스만 정리 완료.
+- 모델 프로필 화면 개선안 13개: 사용자 "다 구현해" 승인으로 구현·설치 완료. 최종 확인창은 표시와 로직 6건 확인, 브라우저 실제 클릭은 입력 문제로 미확인. 아래 최신 UI 기록 참조.
+
+3. 모델 프로필 화면 개선안 원안 보존 — 13개 구현·설치 완료 (2026-10-28)
+--------------------------------------------------------------------------------
+확인 방법: 실행 중인 관리자와 겹치지 않게 임시 데이터 폴더·임의 포트로 관리 화면을 띄워 DeepSeek과 gemma4 12B를 골라 봄. 모델은 적재하지 않음, 코드 변경 없음.
+A. 틀린 정보를 주는 곳 (먼저)
+  1) 레이어 배치 아래 "저장한 배치를 실제 엔진 실행에 연결하는 작업은 별도입니다" — 낡음. llama 계열은 이제 배치대로 실행됨.
+     → 모델 종류별 문구(llama: "다음 실행부터 이 배치로 나눠 실행", DeepSeek: "앞/뒤 2단계 split 사용").
+  2) DeepSeek을 고르면 레이어 배치 화면·"이 구간 모델(섞기)" 칸이 보이지만 실제로는 쓰지 않고, 쓰이는 split 칸은 숨겨져 있음.
+     → DeepSeek은 split 칸을 보이거나, DeepSeek도 배치대로 실행하도록 연결.
+  3) "마지막 구간은 이 PC" 규칙을 저장할 때 오류로만 알 수 있음. → 마지막 구간 PC를 "이 PC"로 고정·즉시 경고, 요약에 "API 제공: 이 PC" 표시.
+B. 헷갈리는 구조
+  4) 저장 버튼 두 개("레이어 배치 저장", "모델 프로필 저장"). → 하나로 합치거나 저장 안 된 쪽 표시.
+  5) llama 모델의 파일 상자가 DeepSeek 양식 그대로: 제목 자리에 "레이어 배치에서 적재 위치 지정", 경로는 Ollama 해시(sha256-fb6f…),
+     비활성 Engram 칸, Tokenizer 칸에 "GGUF 내부 토크나이저" 글자. → 읽기 전용 정보(이름·아키텍처·크기·레이어 수·파일 크기·원본 경로), 해시 경로는 접기.
+  6) "DeepSeek 병목 진단" 카드가 모델 프로필 탭 맨 위. → "상태 · 메모리" 탭으로.
+  7) "변경은 다음 모델 로드부터 적용됩니다" 4번 반복. → 저장 버튼 옆 한 번.
+C. 레이어 배치·섞기 사용성
+  8) "이 구간 모델(섞기)"가 직접 입력 칸(오타는 실행 때 알게 됨). → 그 구간 PC의 등록 모델 선택 상자, 섞을 때 구간별 아키텍처·레이어 수·폭 표시,
+     다르면 노란 경고만(막지 않음).
+  9) 배치가 글자 요약뿐. → 0~마지막 레이어 가로 막대를 PC 색으로, 빈틈·겹침은 빨강. 자동 배치 제안은 넣지 않음(보여 주기만).
+  10) 여러 PC 배치에서 꺼지는 설정(추측 토큰 수, 컨텍스트 체크포인트, 문맥 이동)을 알리지 않음. → 회색 + "여러 PC 실행 시 적용 안 됨".
+  11) "+ 구간 나누기"가 제목 오른쪽 끝에 떨어져 있어 어느 구간을 나누는지 모름(가장 긴 구간을 반으로). → 구간마다 "나누기·삭제" 버튼.
+D. 모델 목록
+  12) 37개가 한 줄 목록, 라벨에 id 중복, 초안 헤드(mtp-q2_0 · qwen4exp-mtp)가 채팅 모델처럼 섞임.
+      → 계열별 묶음(optgroup)·검색 칸, *-mtp 아키텍처 제외(engines.NOT_CHAT에 qwen4exp-mtp).
+  13) "할당 문맥 131072"가 비활성 입력 칸 → "모델 최대 문맥" 정보 줄로.
+우선순위: 1차 1·2·3·7·12(초안 제외)·13, 2차 4·5·6·10, 3차 8·9·11·12(묶음·검색).
+
+4. 완료 기록 (시간순 요약, 원문은 정리 전 전문)
+--------------------------------------------------------------------------------
+[10-23] 엔진 즉사(socket 10054) 해결: 파일 티어 읽기마다 임시 스레드 생성 + 이벤트 핸들 미해제 → 상주 ReadPool, 핸들 RAII. (asdasd-update3)
+[10-23] 디코딩 그래프 재사용, 대화 KV 재사용, 두 PC 프리필 겹치기 등: 테스트 모델 디코딩 118 → 256 tok/s. (asdasd-update5)
+[10-23 Codex] 복구 가능한 오류(RequestError)와 치명적 오류 구분, 프리픽스 저장 실패는 즉시 오류 반환. 테스트 갱신(test_cluster/upgrade/pc_connect).
+  오류 복구 수정본을 build-cluster-cpu/cuda에 적용, asdasd에 illama-error-recovery-update.zip 전송(원격 설치 미확인).
+[10-23] illama 앱 통합(illama.py, chat\illama_chat.py; 포트 8000/19440/19443), 캐릭터챗 모듈 분리, 관리 화면 "모델 프로필" 탭,
+  API 연결 창·채팅 스트리밍 수정, Flash-Next 모델 목록 표시. asdasd-update7·8·9 전송(원격 설치 미확인).
+[10-24] 서버 자체 창 표시, 모델 헤더 캐시(목록 5.3 s → 0.02 s), 채팅 컨텍스트 상한 1,048,576, 네이티브 엔진 illama.exe에 통합.
+[10-25] asdasd "No module named 'jinja2'": third_party\python에 jinja2·markupsafe·regex 동봉. asdasd-update10 전송(원격 설치 미확인).
+[10-27] Qwen 3.8 27B MTP 켜기(139–146 tok/s)·mmproj 연결.
+[10-28] 별도 추측 모델 VRAM 보정(--fit-target), 모델별 VRAM/RAM 고정 여유, KV 형식 세분화, GGML_CUDA_FA_ALL_QUANTS 재빌드.
+[10-28] 레이어 분할 P0: 공통 단계 프로토콜·실행기(illama_stage), 시험 모델로 1~4단계 일치.
+[10-28] 전송 계층 이름 ds41_net → illama_net. P1: DeepSeek을 공통 단계 구조로(기존 front/back과 토큰·logit·전송 바이트 동일, 3·4단계도 동일).
+[10-28] P2(llama.cpp 계열): llama.cpp 핵심부에 레이어 구간(아키텍처별 코드 무수정). 아키텍처별 소형 모델 136개 중 129개 모든 분할 비트 동일.
+  정정: P1 보고의 "추측 초안 채택 확인 포함 127개"는 틀렸음 → verify 경우 추가해 실제로 시험(ds41 158개).
+[10-28] P3: 입력층 자동 적재, 레이어 출력 표시 3종, Gemma 4 분할 동일 → Gemma 한 PC 전용 제한 해제.
+[10-28] P4: illama slice(단계 파일), illama serve --stage-prev(마지막 구간 서버 + 원격 앞 단계, 단일 서버와 토큰·확률 동일),
+  연결 관리자가 저장된 여러 PC 배치대로 실행(llama_stages.py, /worker/stage/start|stop).
+[10-28] DeepSeek 기본 실행을 공통 단계 실행기로(사용자 결정). 실행 중 엔진은 재시작하지 않음 — 다음 실행부터.
+[10-28] 파일 섞기(키메라): 원본 F32 + 미세조정 Q8_0 = 합친 파일과 결과 동일(test_stage_mix 24, test_llama_stages 20).
+  같이 고친 것: Windows llama.cpp 인자 복원 오류("invalid argument: serve"), 서버의 입력층 자동 판단.
+  섞기 회귀 시험은 사용자 요청으로 중간에 중단(마지막 완주는 섞기 직전 바이너리 기준 전부 통과).
+백업 위치: ..\illama-reverse-setup\ backup-before-illama-engine, backup-before-stage-p1, backup-before-illama-net,
+  backup-before-p2-llama, backup-before-p4, backup-before-fa-all-quants, backup-before-mtp-mmproj.
+================================================================================
+
+[10-28 Codex 리뷰 수정] 현재 설치본 오류 R1~R6 수정 및 실제 앱 반영
+- R1: 배치표 미저장 모델의 None 순회 예외 수정. 실제 공개 API에서 미저장 소형 모델 load/unload 성공.
+- R2: 분할 실행에서 --ctx-checkpoints/추측 전용 옵션 제거. 성능 ON + 실제 분할 생성 확인.
+- R3: 같은 세션의 비연속 PC 구간 추가 시 기존 프로세스 보존, 다른 세션·키는 거부. 원격/로컬/원격/로컬 4구간 CPU fixture에서 원격 2개+로컬 1개 생존, 단일 실행과 생성 토큰 동일, 종료 후 모두 정리.
+- R4: 단계 로딩/실행을 active 상태에 포함. 외부 단계가 실행 중이면 로컬 모델 load와 작업기 종료 거부. 실제 API 503/409와 기존 단계 생존 확인.
+- R5: 마지막 구간의 RAM/GPU 번호를 서버 명령/환경에 반영. 고정 배치에서는 자동 fit을 끄며 RAM은 GPU/KV/mmproj offload를 끔.
+- R6: 독립 패키지 모듈/토크나이저/상대 경로 구성 수정. 깨끗한 폴더에서 pc_connect.py/pc_start.py --help 성공. 모델 없는 패키지 import 검증이며 원격 설치 검증은 아님.
+- 대상 앱만 유휴 확인 후 재시작: 이전 39508 -> 42840. /illama/health 및 채팅 health 정상. 다른 앱/모델 설정은 변경하지 않음.
+
+[10-28 Codex Muse 수정]
+- 최신 기존 엔진 fc677299...에서도 Muse 일반 NVFP4의 HTTP500/콜론 반복 재현.
+- Muse 그래프가 attention gate 및 FFN up/gate/down의 비단위 weight scale을 전달하지 않던 것을 수정. 가중치/활성값 기본 정책/템플릿을 바꾸지 않음.
+- 수정 객체가 실제 연결된 엔진 SHA256 cf5b2096e6479d17e9b712215fac1ebf980786b551b5913508809669ac408629를 설치.
+- NVFP4 및 기존 일반/abliterated/DFlash 별칭 총 5조건 x 4질문=20개 실제 응답 모두 HTTP200, 정상 최종 답. 한국 수도/17+25/번역/정확 JSON 확인. NVFP4는 mmproj+DFlash 동시 연결.
+- 설치·재시작한 실제 illama 공개 API에서도 NVFP4 4질문 정상. 검사 후 이 검사의 모델만 unload. 정식 언어 품질시험·262K 장문·실제 이미지 품질 완료 주장은 아님.
+- 첫 분리 빌드는 경로 비교 오류로 수정 객체가 제외됐음. 해당 실패 검사/빌드를 보존하고 객체 포함 assert를 추가한 corrected 빌드로 검증·설치했음.
+- HRT 블록 FP8 지원은 아래 최신 완료 기록으로 갱신됨. 원본 코드·스케일 보존, 수치 검증, 등록 및 실제 앱 응답 완료.
+- 근거/백업: C:/Users/yy200/Documents/Codex/2026-10-05/https-github-com-kstevica-strata-utm/work/illama-fixes-20261028/
+
+
+[10-28 Codex 최종 반영] R1~R6 + Muse 일반 NVFP4 + HRT native block32 FP8
+- 현재 설치 엔진 SHA256 d2baea5c707fb0237afca26359b6eafa571c12bb2685d01113910a7f02ee248c. cf5b2096...의 Muse 스케일 연결 수정도 포함. 이전 엔진/소스 백업 보존.
+- HRT 등록 ID muse-glimmer-30b-hrt-nvfp4:latest, 모델 SHA256 a8c76e1cdc8d47faaf11eb120544cc7f6bce176403690d6945d9233a338c1bc4, 18,249,921,056 bytes. 기존 mmproj+DFlash 모두 연결. 생성 GGUF와 등록 blob은 하드링크이며 Downloads 원본 두 개는 보존.
+- HRT 출력 E4M3 코드와 32원소 단위 E8M0 스케일 원형 유지. CUDA cuBLASLt MXFP8 FP8xFP8 Tensor Core/F32 누산 및 CPU 참조 구현. BF16/Q8 가중치 대체 아님.
+- HRT 모든 416 NVFP4 행렬의 전체 코드·스케일, FP8/E8M0 전체 바이트, BF16 임베딩, norm 및 Q/K 행 재배치를 검증. 총 1564 텐서 저장 해시 일치. 아키텍처/토크나이저/템플릿과 QK norm 상수는 config가 없는 원본 대신 로컬 일반 Muse GGUF에서 가져온 전제를 명시.
+- 블록 FP8 ggml CPU/CUDA 수치 14조건, 기존 채널 FP8 수치 19조건, 변환기 6+3검사 통과. 수치 검사는 각 조건의 출력 표본이며 원본 코드·스케일 대조는 전부 검사.
+- 최종 설치 엔진에서 기존 Muse 5조건 x4질문=20응답 정상 종료. HRT 분리 엔진 4질문과 실제 앱 4질문도 최종 답 확인. 일반 모델 일부의 번역 첫 표현 train->전차는 어휘 오차로 남아 있음; HTTP500/콜론 반복과 구분. 정식 품질 점수 아님.
+- 일반/HRT 모두 최종 엔진 262144 Q8 target/draft KV, mmproj+DFlash 동시 로드와 텍스트 및 빨강/파랑 좌우 이미지 생성 확인. 본체53/53, draft6/6 GPU층, CPU KV 검출 없음. 전체 GPU loaded 평균/최고 일반23331.21MiB, HRT22209.21MiB; 검사 전체 최고 일반23527.21MiB/HRT22419.21MiB. CPU_Mapped 임베딩/스케일은 별도 존재. 실제262K 장문을 채운 시험이 아님. Q8 통과하여 Q5_1 재시도 불필요.
+- 최종 엔진 단계 프로토콜54 + 관리자/API14검사 통과. 원격/로컬/원격/로컬 4구간 loopback CPU 실제 생성 토큰 일치·기존 단계 보존·종료 확인. 물리 두 PC/대형 모델, 과거 exact logprob 검사를 통과했다고 바꾸지 않음.
+- 실제 앱은 유지, 이번 검사 모델은 언로드, active_inference=0 확인. 과거 큐 재개/다른 앱 종료/가중치 다운로드/원본 삭제/원격 업데이트 없음.
+- 보고/완료 감사/모든 근거: C:/Users/yy200/Documents/Codex/2026-10-05/https-github-com-kstevica-strata-utm/work/muse-block-fp8/REPORT.md 및 completion-audit.json. 기존 미완성 메모 PENDING-MUSE.md에도 최신 완료 추가 기록.
+
+
+[10-28 Codex UI 반영]
+- 위 개선안 1~13 모두 구현하여 기존 illama 폴더에 설치. 프로필·배치 원자적 통합 저장, 모델별 실제 실행 안내, DeepSeek split 노출, 마지막 로컬 고정, 읽기 전용 모델 정보, 진단 탭 이동, 구간별 등록 모델 선택·불일치 경고·PC색 막대·나누기/삭제, 다중PC 미적용 설정 안내, 검색/계열 묶음/초안 제외, 최대 문맥 정보 표시.
+- 백엔드 8건, 관리자/API CPU 회귀 14건, 확인창 소스 로직 6건 통과. 실제 브라우저에서 배치 편집·혼합 경고·통합 저장·빈틈 오류/차단과 설치 화면 확인. 확인창은 실제 표시 확인, 버튼 라이브 입력은 이전 native confirm 이후 자동화 입력이 응답하지 않아 미확인으로 기록.
+- 앱 PID 30956 유지, health 정상·active_inference=0·적재모델0. 설정 해시 동일, 엔진/가중치 변경 없음. UI 임시 서버만 종료. asdasd 배포/물리 두 PC/GPU 추론 검사 없음. DeepSeek 3대 이상 흐름은 기존 보류 유지.
+- 보고·설치 해시·백업·최종 검증: C:/Users/yy200/Documents/Codex/2026-10-05/https-github-com-kstevica-strata-utm/work/illama-ui-20261028/REPORT.md, install-receipt.json, verification-receipt.json, before/
+
+
+[10-28 PC별 자유 레이어 구성·참조형 키메라 프리셋]
+- 사용자 승인: PC별 여러 구간, 임의 실행 순서, Gemma/Qwen 등 구간별 원본 모델 변경. 자유 모드에서 역순/반복/생략/모델 혼합 저장 허용, 자동 번호순 정렬 없음. PC별 카드와 전체 실행 순번·앞으로/뒤로·순번 적용 제공.
+- 이름 있는 프리셋 저장/불러오기/갱신. 기존 설정의 chimera_presets에 PC/모델/레이어/순서만 저장하며 가중치 파일을 만들지 않음. 채팅/API 모델 목록에 프리셋 ID 노출, 각 PC가 자기 원본을 읽어 실행. 기존 원본/모델별 배치 보존.
+- 검증용 작업기는 삭제. 실제 설치에는 등록하지 않았으며 기존 asdasd만 유지. 임시 UI 서버 종료.
+- 28개 저장/프리셋/회귀 검사, 관리자/API CPU 14건, 소형 CPU 역순·모델 혼합 3조건 통과. 프리셋 공개 API 저장→목록→적재→5토큰 생성→언로드 확인. 실제 모델의 GPU 품질 및 물리 두 PC 검사는 아님. 이전 UI 기록에서 미확인이던 확인창 실제 취소/폐기 클릭도 확인.
+- 임의 편집/저장은 가능하지만 입력·출력층/공유 KV/텐서 폭 오류는 실행 시 남음. API 마지막 구간은 현재 로컬이어야 하며 원격 마지막 구성은 저장 허용·실행 오류. DeepSeek 3대 이상/Strata native 보류 유지.
+- 기존 모델 레이어별 물리 저장은 검토만 함. 원본 GGUF+레이어 참조 인덱스+프리셋 우선, 필요한 구간만 slice로 내보내기 권장. 공통 정보/전역 텐서 중복과 구간당 프로세스 비용 때문에 전체 모델 일괄 분할은 적용하지 않음.
+- 대상 앱 유휴 확인 후 PID 30956→26668. 설정 SHA 동일, 엔진 d2baea5c... 그대로, 가중치 변환·삭제·다운로드·원격 업데이트 없음.
+- 보고/검토/설치/검증: C:/Users/yy200/Documents/Codex/2026-10-05/https-github-com-kstevica-strata-utm/work/illama-free-layout-20261028/REPORT.md, LAYER-STORAGE-REVIEW.md, install-receipt.json, verification-receipt.json
+
+[10-29 Claude] 분할 실행 추측·메모리 맞춤·문맥, 그래프 크기 수정 반영, 채팅창 실행 설정
+- 코덱스가 별도 exe에만 넣었던 그래프 크기 수정(n_tensors에 형태만 있는 텐서 포함)을 소스에 반영하고 build-illama-cuda\illama.exe 재빌드.
+  64층 고정 파일 30:31 단계: 수정 전 GGML_ASSERT(cgraph->n_nodes < cgraph->size), 수정 후 정상.
+- 분할 배치·한 PC 프리셋: 마지막 구간 모델의 초안 모델/MTP, --fit 유지. 문맥은 채팅창 입력+출력 컨텍스트(학습 문맥 상한, 바뀌면 재적재).
+  틀린 초안은 앞 단계도 되돌림(순환 상태는 단계 --rollback). 분할 중 RAM 프롬프트 캐시 끔. MTP 초안은 고정 파일이 없어 미확인.
+- 채팅창 "모델 / 기능"에 선택 모델의 실행 설정(KV 형식, 추측 토큰 수, 한 PC 문맥, 스레드, 배치, 여유 메모리, 성능·특화 커널) 저장. 다음 실행부터 적용.
+- 시험: test_chain_spec 136, test_stage 54, test_stage_llama 338, test_stage_ds41 158, test_stage_serve 63, test_stage_mix 통과, test_llama_stages 27, test_pc_connect 통과.
+- 백업: ..\illama-reverse-setupackup-before-chain-spec (이전 exe d2baea5c… 와 Python/채팅 파일). 실행 중인 앱은 재시작하지 않음(Python 변경은 앱 재시작 후 적용).
+
+[10-29 Claude] DeepSeek 전문가 순위 채움, CPU/PCIe 분배 옵션, DSpark(MTP) 공통 실행기 확인
+- 원인: 분할 실행은 순위 파일이 없으면 VRAM 전문가 캐시를 번호순(층마다 0,1,2…)으로 채웠고, 메시지마다 VRAM 재배치 때 그 순서로 다시 채움.
+  10-24 기록(앞쪽 21층): 생성 11.8~14.5 tok/s, 검증 1회 약 172 ms(뒤 77 / 앞+통신 95), 앞쪽 전문가 8064개 중 VRAM 약 2256개, 나머지 RAM 38 GiB·SSD.
+- 연결 관리자: ranked 설정이 비어 있으면 모델 폴더의 rank-*.bin(하나일 때)을 --ranked로 넘김. 앞쪽: rank-1017-v3.bin(배포처 파일, 40층×384).
+- 엔진 ds41 단계: --pcie-frac(토큰 1개 생성), --tier-batch-pcie(입력·검증) 0..1 추가. 없으면 기존 기본값(0.25 / 1.0). 연결 관리자 FLOATS·TUNABLE에 추가.
+  이 PC 앞쪽 설정에 tier-batch-pcie 0.45(Strata가 이 PC에서 측정한 값) 추가. 백업: ..\illama-reverse-setup\backup-before-chain-spec\connections.before-pcie.json
+- DSpark: 코드는 이미 있었음(speculation dspark + 머리 단계의 --draft-sidecar). 공통 실행기 경로는 시험이 없어 test_stage_ds41에 추가:
+  2구간 == 예전 앞/뒤(비트 일치, 추측 발생), 3구간 == 추측 없는 실행(토큰 일치).
+  사이드카 파일은 이 PC에 없음: IndrasMirror/DeepSeek-V4.1-Flash-1017-GSQ-Uncensored의 V41-MTP-Vision-1017.Q2_K.gguf(5,661,492,320 B). 다운로드 안 함.
+- 시험: test_stage_ds41 185(새 전문가 계층·DSpark 포함), test_pc_connect(CUDA, 새 엔진) 통과. 실제 DeepSeek 속도 측정·두 PC 검사는 안 함.
+- 캐시/CPU 경로는 파일 경로와 반올림이 달라 시험 모델에서 첫 생성 단계 로짓 차 최대 약 0.03(크기 1.4) — 입력 구간은 비트 일치.
+
+[10-29 Claude] asdasd 구조 업데이트 전송 (8AD455와 같은 illama 구조)
+- 이유: 8AD455는 DeepSeek를 공통 단계 실행기(illama.exe stage --kind ds41)로 띄움. asdasd는 10-25 update10 이후 미갱신(예전 ds41_cluster --role back) → 맞물리지 않음.
+- 꾸러미: connection-data\updates\asdasd-structure-20261029\ (zip 755파일 482MiB: illama.py·chat·tools·third_party·runtime\cuda·build-illama-cuda\illama.exe, connections.json/모델/채팅기록/소스빌드 제외)
+  install_illama_update.py: 실행 중이면 거부, 기존 폴더는 이름만 바꿔 백업, connection-data 이전(키 출력 안 함), 엔진 경로·모델 경로 검사, 로그인 대기 재설치, --check.
+  rank-1017-v3.bin(뒤쪽 폴더용), CLAUDE-UPDATE-GUIDE.ko.md(드라이버 580+, 방화벽: 엔진 exe 바뀜 → 사용자 확인 후 Tailscale 한정 규칙).
+- 이 PC에서 가짜 예전 설치로 설치 시험 통과, 새 폴더 앱 기동(채팅·관리자 200) 확인. tailscale file cp 로 asdasd에 전송(exit 0). 원격 설치는 미확인.
+
+[10-29 Claude] DSpark 전문가 줄이기(keep) 분할 실행기 옵션
+- 엔진 ds41 단계: --draft-count FILE(블록별 전문가 사용 횟수 기록) / --draft-keep FILE --draft-keep-k K(많이 쓰인 K개만 VRAM에 적재).
+  ds41_dspark의 STRATA_DSPARK_COUNT/KEEP를 엔진 안에서 설정. 둘은 함께 못 씀(keep 중엔 번호가 바뀜). K는 3..128.
+  횟수 파일은 256회 실행마다 다시 씀: 연결 관리자가 언로드 때 엔진을 강제 종료해 소멸자가 안 돌기 때문.
+- 연결 관리자: 프로필 키 draft-count, draft-keep(경로), draft-keep-k(0..4096). draft-keep 파일 없으면 누락 표시.
+- 시험: test_stage_ds41 CPU 176 / CUDA 191(횟수 3줄×8, K=3·8에서 토큰 == 추측 없음, K 없으면 거부), test_pc_connect CUDA 통과.
+- 실행 중이던 illama.exe는 build-illama-cuda\illama.exe.running-old 로 이름만 바꾸고 새로 빌드(18:20). 로드된 DeepSeek는 옛 엔진 그대로.
+- 미적용: DeepSeek 사이드카가 두 PC 모두 없음. asdasd는 이 엔진·관리자 변경이 아직 없음(다음 업데이트 필요).
+- [18:43] asdasd에 작은 업데이트 전송: connection-data\updates\asdasd-dspark-keep-20261029\ (zip 5파일 95MiB sha ebec6156…,
+  apply_illama_delta.py: 설치본이 10-29 16:10 꾸러미 버전일 때만 교체·백업, 실행 중이면 거부 / CLAUDE-DELTA-GUIDE.ko.md). 가짜 폴더로 적용 시험 통과. 원격 적용은 미확인.
+
+[10-30 Claude] asdasd 레이어 구간 "the stage did not start" (gemma 12b 테스트: 0-23 이 PC / 24-46 asdasd / 47 이 PC)
+- 원인: llama_stages.Stages가 구간 엔진을 os.environ 그대로 띄움 → PATH에 illama\runtime\cuda 없음.
+  이 PC는 CUDA 13 툴킷이 시스템 PATH에 있어 동작, 툴킷 없는 PC는 illama.exe가 DLL을 못 찾아 출력 없이 0xC0000135로 종료 → 빈 로그.
+  (DeepSeek Native는 layout.engine_env()를 써서 영향 없음.) 이 PC에서 CUDA를 PATH에서 빼고 illama.exe --help → 0xC0000135, 출력 0바이트로 재현.
+- 수정: llama_stages.py 구간 환경을 layout.engine_env() 기반으로, 빈 로그일 때 종료 코드를 오류에 표시.
+- 시험: CUDA를 PATH에서 뺀 상태로 test_llama_stages 27 통과. asdasd는 아직 미적용.
+- 첫 오류("마지막 실행 구간의 PC가 원격")는 설계상 제한(API 서버가 이 PC에서 마지막 구간을 실행) — 마지막 행이 asdasd였던 배치.
+
+[10-30 Claude] 지휘 위치 통일: 레이어 배치의 마지막 구간이 다른 PC여도 실행 (사용자: "두 실행기를 하나로")
+- 전: llama.cpp 계열은 마지막 구간 = API 서버여야 해서 마지막 행이 원격이면 "마지막 실행 구간의 PC가 원격입니다"로 거부. DeepSeek은 앞 단계가 지휘해 제약 없음.
+- 후: 마지막 행이 원격이면 이 PC 서버는 출력 헤드만(--layers N:N), 사슬 마지막 단계는 마지막 층까지 계산 후 헤드 대신 행을 돌려줌(마지막 층의 --hidden-out).
+  샘플링·추측 검증·되돌리기·API는 이 PC. 배치 순서는 그대로.
+- llama.cpp(deps/kllama): 헤드 전용 범위 [n,n), llama_model_params.layer_no_head, hparams.stage_no_head. 마지막 층이 답 행만 남기는 아키텍처(inp_out_ids)는
+  헤드 전용 단계가 전체 행에서 그 행만 고름(llm_graph_input_stage::outputs_only). 행 크기는 앞 층 출력 기준(qwen4exp 하이퍼 연결: 토큰당 4벡터).
+- 실행기: Settings.head, ds41·toy는 헤드 없는 단계 거절. 관리자: llama_stages.Chain.head_only/server_layers/server_placement.
+- 시험: test_stage_serve CPU 102 비트 동일 / GPU 102(헤드 전용만 로그확률 차 ≤9.5e-6, 토큰 동일: 마지막 층 FFN을 모든 행에 계산해 행렬곱 크기 다름),
+  test_llama_stages 60(마지막 행 원격 배치 2종 포함), test_stage_llama_archs 136개: 기존 방식 회귀 없음(CPU 129/2/5/0, GPU 기존 융합 차 2개 그대로),
+  --head-only CPU 실패 0(127 전부 동일, deepseek4·mimo2는 마지막 층 l_out 표시가 없어 거절), GPU 실패 2(llama4-moe·maion-coder, GGML_CUDA_DISABLE_FUSION=1이면 동일).
+  test_stage(toy) 54, test_stage_ds41 CPU 176, test_stage_llama 338, test_chain_spec 142, test_stage_mix 23 통과.
+- asdasd 전송: connection-data\updates\asdasd-unified-head-20261030\ (16파일, sha bf6656b0…, 10-29 작은 업데이트 포함·두 기준 버전 모두 적용 가능). 원격 적용은 미확인.
+
+[2026-10-30 Claude] Gemma 4 MTP 초안이 다른 PC의 층 KV를 읽어 서버가 꺼지던 문제 + 추측 켜기·끄기
+- 증상: "gemma 12b 테스트"(이 PC 0-24, asdasd 24-48) 로드 중 "layer 3 reads the KV cache of layer 47 of the model it drafts for, which this process does not hold".
+  Gemma 4 assistant 초안은 자기 KV 없이 본 모델의 마지막 두 층(46 SWA, 47 전역) KV를 그대로 읽는데, 헤드 전용 서버에는 그 KV가 없음.
+- 해결(일반): 서버가 초안이 읽는 층 중 자기가 갖지 않은 층의 KV 사본만 잡고(llama_stage_set_default_kv, 재사용 층은 원래 층),
+  그 층을 가진 구간이 그래프의 KV 저장(set_rows) 직전 값을 매 단계 보냄(llama_set_stage_kv_out). 프로토콜: KvLayers(접속 직후 1회), KvRows(단계마다),
+  체인 끝 구간이 want 3 답에 [행 바이트, 행, KvRows...]. 중간 구간은 전달. 캐시가 f16/bf16이면 그 정밀도로 전송(복원하면 같은 값), 그 밖은 f32.
+- 첫 시험 버그: ggml_set_rows 피연산자 순서(src = 값, 위치, 대상)를 잘못 읽어 저장 노드를 못 찾음 -> 수정.
+- 확인: 회귀 test_stage_serve·test_chain_spec 142·test_llama_stages 64 통과. 실제 모델(사용자 지시): "테스트" 키메라(서버 47층, 46층 사본) 정상 답변, 채택 209/720.
+  gemma4-12b-q4-mtp를 asdasd 배치 모양(구간 0-24, 24-48 --hidden-out, 서버 48:48)으로 이 PC에서 실행: 혼자 실행과 토큰·로그확률·초안 채택 수(138/478, 164/272) 완전 동일.
+- 채팅 모델 실행 설정에 "추측 (MTP·초안 모델)" 켜기·끄기(설정 키 draft). 끄면 초안 인자·초안 KV·예약·구간 rollback 없음.
+- asdasd 전송: connection-data\updates\asdasd-draft-kv-20261030\ (19파일, sha c62932b7…, 앞선 두 업데이트 포함, 네 가지 설치 상태 모두 적용 시험 통과). 원격 적용은 미확인.
+
+[2026-10-30 Claude] 한 PC에 구간이 여럿이면 "socket 10048"로 구간이 안 뜨던 문제 -> PC당 엔진 하나·포트 하나
+- 증상: 이 PC 0-12 / asdasd 12-24 / 이 PC 24-36 / asdasd 36-48 배치에서 "layers 24-35 ... stage: listen (socket 10048)".
+  원인: 구간마다 프로세스·포트(19441, 19442, ...)였고 두 번째 구간 19442가 연결 관리자의 작업기 포트(Tailscale 주소)와 겹침.
+- 해결(사용자 결정: 포트 하나로): 한 PC의 구간은 개수와 상관없이 엔진 하나(illama stage --rows FILE)가 맡고 계산 포트 하나(19441)로 받음.
+  다음 구간 주소는 HOST:PORT#ID(ID = 체인 안 순서), Hello 끝에 대상 ID. illama::net::Hub: 한 포트 뒤 여러 재연결 세션을 세션 id로 원래 세션에 연결.
+  구간별 장치는 엔진 안에서(--gpu N, RAM 구간 --gpu -1 = GPU 없음, 예전 CUDA_VISIBLE_DEVICES=-1과 같음). 다 연결된 뒤 들어온 연결은 이유와 함께 거절.
+- 시험: 새 test_stage_host.py 37(64층 32구간을 두 프로세스에 번갈아, 헤드 전용 서버 == 혼자 실행 비트 동일; 중계기로 연결 64번 끊고 재연결 128번 == 같은 답;
+  모르는 구간 번호 거절). 회귀: test_stage 54, test_stage_ds41 191, test_stage_llama 338, test_stage_mix 23, test_stage_serve 102, test_chain_spec 146,
+  test_llama_stages 94(PC가 번갈아 한 층씩인 배치 2종 추가), test_pc_connect 통과.
+- 방화벽(사용자 허락, 관리자 PowerShell): 이 PC에 'illama stages 19441 (asdasd via Tailscale)' 추가 - TCP 19441, 로컬 100.70.76.70, 원격 100.101.179.4만.
+- asdasd 전송: connection-data\updates\asdasd-stage-host-20261030\ (19파일, sha d66ed808…, 앞선 세 업데이트 포함, 여섯 가지 설치 상태 적용 시험 통과).
+  asdasd 방화벽 19441은 안내에서 확인만 하고, 없으면 사용자 허락 후 추가. 원격 적용은 미확인.
+
+[2026-10-30 Claude] DeepSeek "두 PC의 ... speculation 설정을 맞추십시오" + DeepSeek를 다른 모델과 같게(사용자 지시)
+- 원인: 공통값 중 speculation만 다름(이 PC lookup, asdasd dspark). 바뀐 동작: 공통값(split·capacity·context·batch·span·enc-skip·speculation, draft-max)은
+  모델을 서비스하는 중앙 PC의 값이고 작업기는 그것을 받음(adopt_shared). 불일치 오류 없음. test_pc_connect 'worker-takes-the-central-pc-shared-values'.
+- 추측 규칙(모든 모델 같음, 사용자 지정): 추측 켜기+DSpark 끄기 = (MTP·초안 모델이 있으면 그것) + lookup, 켜기+DSpark 켜기 = (MTP·초안) + DSpark(lookup 없음), 끄기 = 없음.
+  DeepSeek: lookup / dspark / off. llama.cpp 모델: --spec-type draft-mtp|draft-dflash + ngram-simple(lookup). 기본값 켜기 -> 초안 없는 llama 모델도 lookup이 켜짐.
+- 채팅 "모델 / 기능" 실행 설정: DeepSeek도 표시(추측, DSpark, 추측 토큰 수 1-5; KV는 엔진이 Q8 고정이라 Q8만). llama 모델은 추측(MTP·초안+lookup), 토큰 수.
+- 키메라: DeepSeek 파일이 모델 목록에 나옴(채팅 목록에는 파일이 아니라 기존 DeepSeek 모델과 DeepSeek 프리셋만). DeepSeek 프리셋은 DeepSeek 엔진으로 실행:
+  첫 구간은 이 PC(명령·토크나이저·API), 나머지는 PC마다 엔진 하나(--kind ds41 --rows), 각 PC의 DeepSeek 프로필(메모리 예산·rank)을 씀.
+  다른 구조 모델과 섞을 수 없음. enc-skip이면 마지막 KV 원천 층을 가진 구간이 그 층 바로 다음에서 끝나야 함(실제 모델은 20층 다음, 예전 split 21과 같은 조건) - 어기면 실행 시 거절.
+- 시험: test_pc_connect 15(DeepSeek 프리셋 두 PC 역할 == 기존 앞/뒤 실행 같은 답), test_llama_stages 101(lookup 기본 켜짐으로 여러 PC 배치 == 혼자 실행).
+- 미구현: DeepSeek KV 캐시 형식 선택(엔진이 Q8_0 고정).

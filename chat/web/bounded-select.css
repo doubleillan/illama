@@ -1,8 +1,0 @@
-.bounded-select-trigger{width:100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left;padding:10px 30px 10px 12px!important;position:relative}
-.bounded-select-trigger::after{content:'▾';position:absolute;right:10px}
-.bounded-select-popup{box-sizing:border-box;margin:0;padding:8px;border:1px solid var(--border-strong,var(--line,#888));border-radius:12px;background:var(--panel,#fff);color:var(--text,#222);box-shadow:0 8px 30px #0005;overflow:hidden;position:fixed;inset:auto;font-size:14px}
-.bounded-select-popup:popover-open{display:flex;flex-direction:column;gap:6px}
-.bounded-select-popup>input{box-sizing:border-box;width:100%;flex:0 0 auto;min-height:34px;margin:0;padding:7px 9px;border:1px solid var(--border,var(--line,#888));border-radius:7px;background:var(--bg,#fff);color:inherit;font:inherit}
-.bounded-select-options{overflow:auto;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable}
-.bounded-select-options>button{display:block;box-sizing:border-box;width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;margin:0;padding:9px 10px!important;min-height:36px;border:0!important;border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer}
-.bounded-select-options>button:hover,.bounded-select-options>button:focus-visible,.bounded-select-options>button[aria-selected=true]{background:var(--panel2,#eee);outline:1px solid var(--accent,#888);outline-offset:-1px}

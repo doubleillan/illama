@@ -2,12 +2,8 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-set "PYTHONUTF8=1"
-set "PYTHONDONTWRITEBYTECODE=1"
-if not exist "%~dp0runtime\python\python.exe" (
- echo Complete Windows release required. See README.md for source builds.
- pause
- exit /b 1
-)
-"%~dp0runtime\python\python.exe" -B "%~dp0packaging\launch.py" %*
+set "ILLAMA_PY=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+if not exist "%ILLAMA_PY%" set "ILLAMA_PY=python"
+if /i "%~1"=="--check" ("%ILLAMA_PY%" -B "%~dp0illama.py" --check & exit /b)
+"%ILLAMA_PY%" -B "%~dp0start_illama.py" %*
 if errorlevel 1 pause

@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="ko" data-manager-base=""><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>illama · PC 연결</title><link rel="stylesheet" href="./style.css"><script defer src="./app.js"></script></head>
+<body>
+<header class="top"><div class="brand"><a id="back-chat" class="back" href="/" hidden>← 채팅으로 돌아가기</a><strong>illama</strong><span>PC · 모델 관리</span></div>
+<div class="chips"><span class="chip" id="chip-pc">이 PC</span><span class="chip" id="chip-session">대기</span></div></header>
+<nav class="tabs" role="tablist"><button role="tab" data-tab="resources">상태 · 메모리</button><button role="tab" data-tab="settings">프리셋</button></nav>
+<main>
+<p id="notice" role="status" hidden></p>
+<p id="cleanup-warning" class="error" role="status" hidden></p>
+
+<section data-panel="resources">
+<div class="card">
+<div class="head"><div><h2>등록된 PC · 실시간 상태</h2><span id="monitor-time" class="hint"></span></div><div class="buttons"><button id="copy-pair" type="button" class="secondary compact">이 PC 연결 정보 복사</button><button id="add-node" type="button" class="compact">＋ PC 등록</button></div></div>
+<textarea id="pair-output" readonly hidden rows="2" aria-label="다른 PC에 전달할 연결 정보"></textarea>
+<form id="node-form" class="sub-form" hidden><h3 id="node-title">새 PC 등록</h3><input id="node-id" type="hidden">
+<label>상대 PC에서 복사한 연결 정보<textarea id="pair-code" rows="2" placeholder="{&quot;name&quot;: …, &quot;url&quot;: …} 를 붙여 넣으면 아래가 채워집니다."></textarea></label><button type="button" id="apply-pair" class="secondary">연결 정보 적용</button>
+<div class="grid"><label>표시 이름<input id="node-name" required maxlength="100" placeholder="예: asdasd"></label><label>서버 주소<input id="node-url" required placeholder="http://100.x.x.x:19442"></label></div>
+<div class="buttons"><button type="submit">PC 저장</button><button type="button" class="secondary" id="cancel-node">취소</button></div></form>
+<div id="monitor-pcs" class="monitor"></div>
+</div>
+<div class="card" id="residency-card">
+<div class="head residency-head"><div class="residency-title-wrap"><h2>PC별 적재 현황</h2><span id="residency-time" class="hint"></span></div><div class="residency-actions"><button type="button" id="residency-save-preset" class="compact">현재 배치를 프리셋으로 저장</button><button type="button" id="residency-pause" class="secondary compact" aria-pressed="false">자동 갱신 일시정지</button><button type="button" id="residency-refresh" class="secondary compact">새로고침</button></div></div>
+<div class="residency-toolbar">
+<div class="residency-tabs" role="tablist" aria-label="적재 항목"><button type="button" role="tab" data-residency="all" aria-selected="true">전체</button><button type="button" role="tab" data-residency="layers" aria-selected="false">레이어</button><button type="button" role="tab" data-residency="mtp" aria-selected="false">MTP / draft</button><button type="button" role="tab" data-residency="mmproj" aria-selected="false">mmproj</button><button type="button" role="tab" data-residency="engram" aria-selected="false">Engram</button><button type="button" role="tab" data-residency="kv" aria-selected="false">KV cache</button><span class="residency-tab-sep" aria-hidden="true"></span><button type="button" id="residency-toggle-all" class="tab-action">상세 모두 펼치기</button></div>
+<input type="search" id="residency-layer-search" class="residency-search" placeholder="레이어 필터 (예: 0, 12, 10-20)" aria-label="레이어 번호 필터">
+</div>
+<div class="expert-policy-row" id="global-lru-policy-bar">
+<span class="hint">자동 가중치 스왑:</span>
+<input type="number" id="global-lru-win" class="policy-num" min="1" max="4096" value="4" aria-label="토큰 창">
+<span class="hint">토큰 내</span>
+<input type="number" id="global-lru-miss" class="policy-num" min="1" max="16" value="2" aria-label="Miss 횟수">
+<span class="hint">회 Miss ·</span>
+<select id="global-lru-order" class="policy-order" aria-label="스왑 순서"><option value="cpu_first">계산 후 이동</option><option value="promote_first">이동 후 계산</option></select>
+<button type="button" id="global-lru-apply" class="secondary compact">적용</button>
+</div>
+<div id="residency-pcs" aria-live="polite"></div></div>
+</section>
+
+<section data-panel="settings" hidden>
+<div class="card preset-card">
+<div id="preset-editor" class="preset-editor">
+<div class="head preset-top-head">
+<div>
+<h2>프리셋 구성 관리</h2>
+<p class="hint">PC·모델·레이어·실행 순서를 이름으로 저장합니다. 가중치 파일은 새로 만들지 않으며, 저장한 이름은 채팅/API 모델 목록에 바로 표시됩니다.</p>
+</div>
+<div class="buttons"><button id="preset-new" type="button" class="secondary">＋ 새 구성</button><button id="preset-reload" type="button" class="secondary">다시 불러오기</button></div>
+</div>
+<div class="preset-meta-strip"><span id="preset-owner" class="hint preset-owner"></span><span id="profile-dirty" class="hint dirty-badge" role="status"></span><span id="preset-feedback" class="hint feedback-badge" role="status" aria-live="polite"></span></div>
+<div class="preset-control-grid">
+<div class="preset-box">
+<div class="preset-box-title">저장된 프리셋 불러오기 · 관리</div>
+<div class="preset-box-row">
+<label class="grow"><span>저장된 프리셋 목록</span><select id="preset-list" aria-label="저장된 프리셋"></select></label>
+<div class="buttons preset-inline-actions"><button type="button" id="preset-load" class="secondary">불러오기</button><button type="button" id="preset-delete" class="secondary danger">삭제</button></div>
+</div>
+</div>
+<div class="preset-box">
+<div class="preset-box-title">현재 구성 이름 지정 · 저장</div>
+<div class="preset-box-row">
+<label class="grow"><span>프리셋 이름</span><input id="preset-name" maxlength="100" placeholder="예: Gemma-Qwen 실험 1"></label>
+<div class="buttons preset-inline-actions"><button type="button" id="preset-save">새 프리셋 저장</button><button type="button" id="preset-update" class="secondary">현재 프리셋 갱신</button></div>
+</div>
+</div>
+</div>
+</div>
+<div class="layer-layout">
+<div class="head layer-layout-head">
+<div>
+<h3>PC별 레이어 실행 파이프라인</h3>
+<p class="hint">위에서 아래 순서대로 실행됩니다. 역순·반복·생략·모델 혼합을 허용하며, 카드를 끌어서 순서를 바꿀 수 있습니다.</p>
+</div>
+<span class="badge">순번 = 실행 순서</span>
+</div>
+<div id="layout-pipeline" class="layout-pipeline" aria-label="실행 파이프라인 요약"></div>
+<p id="layout-help" class="hint layout-help-bar" hidden></p>
+<p id="layout-validation" role="status" class="hint"></p>
+<div id="layout-rows" class="list"></div>
+</div></div>
+</section>
+
+</main>
+<footer>관리 화면은 이 PC에서만 열립니다. 원격 작업기를 켜도 모델은 적재하지 않습니다. 전송에는 신뢰할 수 있는 LAN 또는 암호화된 VPN을 사용하십시오.</footer>
+<dialog id="profile-discard" aria-labelledby="discard-title"><h2 id="discard-title">저장하지 않은 변경</h2><p>현재 변경을 버리고 다른 프리셋 구성을 불러오시겠습니까?</p><div class="buttons"><button type="button" id="discard-cancel">계속 편집</button><button type="button" id="discard-continue" class="secondary">변경 버리고 이동</button></div></dialog>
+<dialog id="expert-move-dialog" class="expert-dialog" aria-labelledby="expert-dialog-title"><div class="head expert-dialog-head"><h2 id="expert-dialog-title">전문가 저장 위치</h2><button type="button" id="expert-dialog-close" class="secondary compact" aria-label="닫기">✕</button></div><div id="expert-dialog-body"></div></dialog>
+<dialog id="save-placement-preset-dialog" aria-labelledby="save-placement-title">
+<h2 id="save-placement-title">현재 배치를 프리셋으로 저장</h2>
+<p class="hint">현재 적재된 레이어 구성과 수동으로 이동한 전문가 위치(VRAM · RAM · SSD)를 새 프리셋으로 저장합니다.</p>
+<form id="save-placement-form"><label>새 프리셋 이름<input id="save-placement-name" required maxlength="100" placeholder="예: DeepSeek-커스텀배치-1"></label>
+<div class="buttons"><button type="submit" id="save-placement-submit">저장</button><button type="button" id="save-placement-cancel" class="secondary">취소</button></div></form>
+</dialog>
+</body></html>

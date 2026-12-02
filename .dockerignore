@@ -1,0 +1,51 @@
+# Keep the image to the source only: everything generated is re-created on
+# first start (inside the container or on the /data volume).
+.git
+
+# local Python environment (rebuilt in the image)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# setup.py outputs and downloads (engine, packs, models, logs)
+/engine/
+/build/
+/build*/
+/dist/
+/packs/
+/mtp/
+/models/
+/Strata-data/
+third_party/llama.cpp/
+third_party/*.zip
+*.done
+*.log
+strata-*.json
+strata-*.txt
+run-*.sh
+run-*.bat
+
+# Local data and Windows compatibility junctions. The image creates its own links.
+/개발/빌드/
+/개발/빌드임시/
+/개발/이전빌드/
+/기록/
+/connection-data/
+/.venv-client/
+/src/
+/include/
+/cmake/
+/deps/
+/third_party/
+/metal/
+/sycl/
+/data/
+/ref/
+/tools/
+/tests/
+/bench/
+/chat/
+/serve/
+/Assets/
+/updates/

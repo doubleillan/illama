@@ -1,0 +1,88 @@
+{
+  "installed_path": "C:\\Users\\yy200\\AI\\kllama.cpp",
+  "source": "https://github.com/krafton-ai/llama.cpp/tree/raon-1-mini-preview",
+  "revision": "fb895662d25868756a19253ca5e0688f99b18994",
+  "cuda": "13.2",
+  "gpu_arch": "120",
+  "runtime_health": {
+    "status": "ok"
+  },
+  "active_models": [
+    {
+      "id": "raon-1-mini-q4-dflash",
+      "aliases": [
+        "raon-1-mini-q4-dflash"
+      ],
+      "tags": [],
+      "object": "model",
+      "architecture": {
+        "input_modalities": [
+          "text"
+        ],
+        "output_modalities": [
+          "text"
+        ]
+      },
+      "created": 1792579324,
+      "owned_by": "llamacpp",
+      "meta": {
+        "vocab_type": 2,
+        "n_vocab": 259840,
+        "n_ctx": 262144,
+        "n_ctx_train": 262144,
+        "n_embd": 2560,
+        "n_params": 28783218602,
+        "size": 19674383528,
+        "ftype": "Q4_K - Medium"
+      }
+    }
+  ],
+  "settings": {
+    "num_ctx": 262144,
+    "batch": 512,
+    "ubatch": 512,
+    "cache_k": "q8_0",
+    "cache_v": "q8_0",
+    "draft_cache_k": "q8_0",
+    "draft_cache_v": "q8_0",
+    "draft_tokens": 7,
+    "parallel": 1
+  },
+  "ollama_version": "0.40.4",
+  "ollama_models": [
+    "raon-1-mini-q4-dflash:latest",
+    "raon-1-mini-q4:latest"
+  ],
+  "ollama_runtime_supported": false,
+  "ollama_runtime_error": "unknown model architecture: 'raon1'",
+  "verification": {
+    "base_generation": true,
+    "dflash_generation": true,
+    "dflash_streaming": true
+  },
+  "deduplication": {
+    "free_before": 143068680192,
+    "files": [
+      {
+        "source": "C:\\Users\\yy200\\Downloads\\raon-1-mini-preview-Q4_K_M.gguf",
+        "target": "C:\\Users\\yy200\\.ollama\\models\\blobs\\sha256-bedbd8a35de6242c686bbbcdc6e8caac1920423e1dd320616ba14b1a04fe1705",
+        "bytes_reclaimed": 19686434304,
+        "sha256": "bedbd8a35de6242c686bbbcdc6e8caac1920423e1dd320616ba14b1a04fe1705",
+        "same_file": true,
+        "link_count": 3
+      },
+      {
+        "source": "C:\\Users\\yy200\\Documents\\Codex\\2026-10-05\\https-github-com-kstevica-strata-utm\\work\\raon-ollama\\draft\\dflash-raon-1-mini-preview-Q8_0.gguf",
+        "target": "C:\\Users\\yy200\\.ollama\\models\\blobs\\sha256-0095f06978f297f0953d8fabc3d06213484b2f47e25ba579026ab7cc7ac117ed",
+        "bytes_reclaimed": 732539296,
+        "sha256": "0095f06978f297f0953d8fabc3d06213484b2f47e25ba579026ab7cc7ac117ed",
+        "same_file": true,
+        "link_count": 3
+      }
+    ],
+    "free_after": 163486330880,
+    "free_delta": 20417650688,
+    "completed_utc": "2026-10-21T10:40:04Z"
+  },
+  "full_262k_prompt_tested": false
+}

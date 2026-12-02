@@ -1,0 +1,3 @@
+# Optional token-mask adapter; install from the official PyPI registry.
+# The adapter rejects other versions until their tokenizer/mask contract is tested.
+llguidance==1.9.1

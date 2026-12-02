@@ -1,26 +1,120 @@
-# Local runtime, credentials, user content and generated release artifacts
-/build*/
-/dist/
-/artifacts/
-/runtime/python/
-/runtime/cuda/
-/runtime-config.json
-/installation-receipt.json
-/connection-data/
-/chat-data/
-/models/
-/release/source-manifest.json
-**/__pycache__/
-**/node_modules/
+# Generated, not source: deterministic build products of tools/ (see docs/).
+# tiny-qwen4exp.gguf is ~113 MB, over GitHub's 100 MB file limit -- regenerate with
+#   python tools/make_tiny_model.py
+bench/tiny-*.gguf
+bench/wide-*.gguf
+bench/micro/*.exe
+bench/micro/*.obj
+bench/micro/*.bin
+bench/micro/*.dll
+bench/micro/*.txt
+*.log
+build*/
+pack/
+logs/
+__pycache__/
+.pytest_cache/
 *.pyc
-*.pyo
-*.gguf
-*.safetensors
-*.pdb
-*.obj
+
+# plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
+*.nsys-rep
+
+# ds4 phase 0 tooling: compiled probes (build from the headers in tools/ds4/) and
+# golden dumps (large; regenerate with tools/ds4/make_goldens.sh).
+tools/ds4/route_probe
+tools/ds4/golden_dump
+bench/ds4-2026-10-05/goldens/
+bench/ds4-2026-10-05/profile-decode/
+bench/ds4-2026-10-08/ctx/
+
+# Pi harness metadata (local session state, not project source)
+*.sqlite
+*.npz
+*.occ1
+td.log
+
+# the expert-cache profile: regenerate with tools/make_default_profile.py (or make_profile.py
+# from a --dump-routing trace); setup.py points every model config's --expert-profile at it
+/data/expert-profile.bin
+
+# created by setup.py on the user's machine
+/.venv/
+/build/
+/third_party/llama.cpp
+/models/
+/packs/
+/mtp/
+/run-*.bat
+/run-*.sh
+/strata-*.json
+/strata-*.log
+/build-strata.bat
+/build-strata-cuda12.bat
+/build-cuda12/
+/.strata-mcp/
+
+# image encoder (setup.py --vision): build output and the generated build script
+build-vision*/
+build-vision.bat
+build-vision-cuda12.bat
+
+# setup.py outputs (engine, downloads) and release builds
+/engine-cuda12/
+/build-release*/
+/dist/
+*.done
+/third_party/*.zip
+
+# IDEs
+.vscode/
+.idea/
+.cursor/
+
+/.ccache/
+/.rocm-win/
+out/
+
+# generated task data that must ship with the benchmark (the repo-wide *.log rule would drop it)
+!tools/gauntlet/tasks/*/workspace/*.log
+
+# Private notes and add-ons live in private/ (never tracked); stray root session notes are ignored too.
+/private/
+/HANDOFF-*.md
+/HANDOFF_*.md
+/RESUME_PROMPT_*.md
+/START_HERE*.md
+
+# Optional two-PC engine's local build and validation artifacts
+/build-cluster-*/
+/build-temp/
+/.venv-client/
+/test-output/
+/tools/v41/cluster/profiles/state/
+
+# Local PC registry, credentials and explicitly saved prefixes
+/connection-data/
+
+# Compiled binaries, runtime assets, local backups, and installer bundles (never tracked in git)
+/bin/
+/runtime/
+/experiments/
+/scratch/
+/_backup_*/
+/illama_update.bat
+/ffcache*
+/update_binary_source.txt
+/dev/tools/illama/cluster/profiles/state/
 *.exe
 *.dll
-*.pyd
-*.log
-.env
-.venv*/
+*.pdb
+*.lib
+*.obj
+*.gguf
+
+# Local build output after folder reorganization
+/개발/빌드/
+/개발/빌드임시/
+/개발/이전빌드/
+/개발/캐시/
+/기록/
+/개발/tools/v41/cluster/profiles/state/
