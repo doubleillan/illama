@@ -204,7 +204,7 @@ struct Stage {
     std::vector<std::pair<int32_t,int32_t>> ranking;
     double busy_ms = 0;          // layers() + (back) output-head time, cumulative
     int64_t busy_tokens = 0;     // columns those layers() calls processed
-    double cache_gib = 0, chunk_gib = 1.5, pass_free = -1;
+    double cache_gib = 0, chunk_gib = 3.0, pass_free = -1;
     bool reopen = false, prompt_seen = false;
     void * vram_hold = nullptr;
     // --ram-dynamic (fit_ram): host_gib = the first prompt's pinned bounce / landing pads (learned), kept afterwards
@@ -333,9 +333,10 @@ struct Stage {
             }
 #endif
             size_t free = 0, total = 0; ggml_backend_dev_memory(ggml_backend_get_device(backend), &free, &total);
-            // dynamic: also leave the graph buffers the first prompt span and decode step will allocate, and the
-            // prompt's expert-side buffers (chunk_gib, learned at the first prompt)
-            const double first = a.vram_dynamic ? (double) pass_growth(a.span, std::min(a.span, a.batch), true) / 1073741824.0 +
+            // dynamic: also leave the graph buffers a full prompt batch and decode step will allocate, plus the
+            // prompt's expert-side chunk/MMQ buffers (chunk_gib), so first inference does not immediately shed VRAM.
+            const int init_ctx = std::max(a.span, a.batch);
+            const double first = a.vram_dynamic ? (double) pass_growth(init_ctx, std::min(a.span, a.batch), true) / 1073741824.0 +
                                                   (double) pass_growth(1, 1, false) / 1073741824.0 + chunk_gib : 0.0;
             const double available = ((double) free / 1073741824.0 - a.margin - first)/std::max<size_t>(1,a.local_share);
             if (a.vram_dynamic) {   // a tight card starts without the cache instead of refusing

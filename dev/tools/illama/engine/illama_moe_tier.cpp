@@ -2689,6 +2689,26 @@ bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bo
     }
     const auto wanted=residency::ram_prefix(candidates,gpu,std::min(budget,a.is_segmented()?a.owner->capacity:a.bytes));
     if(a.is_segmented()) {
+        // Fast O(N) path for retain_only (e.g. VRAM resize_cache promoting a few dozen experts):
+        // simply unmap newly GPU-resident duplicates without memmoving 37+ GiB of RAM!
+        if(retain_only) {
+            const auto t0=now_ms();
+            int64_t dropped=0, kept_cnt=0;
+            for(size_t id=0;id<a.slot_of.size();++id) {
+                if(a.slot_of[id]<0) continue;
+                if(gpu.contains((int64_t)id)) {
+                    a.slot_of[id]=-1;
+                    ++dropped;
+                } else {
+                    ++kept_cnt;
+                }
+            }
+            if(dropped>0) {
+                std::fprintf(stderr,"ranked RAM reconcile (segmented retain-only): kept %lld, unmapped %lld GPU duplicates, %.2f ms\n",
+                    (long long)kept_cnt,(long long)dropped,now_ms()-t0);
+            }
+            return true;
+        }
         std::unordered_set<int64_t> want_ids;
         want_ids.reserve(wanted.size());
         for(const auto& w:wanted) want_ids.insert(w.id);
