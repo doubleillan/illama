@@ -76,21 +76,26 @@ struct PinnedArena {
     void register_slices(std::atomic<int>& ready);
     std::vector<uint64_t> bounds_;
     std::vector<uint64_t> slice_starts;
-    /// Dynamic RAM (segmented): independent 256 MiB segments that use 2 MiB Large Pages whenever
+    /// Dynamic RAM (segmented): independent 64 MiB segments that use 2 MiB Large Pages whenever
     /// SeLockMemoryPrivilege / hugetlbfs is available (falling back to 4 KiB pages per segment if needed).
-    /// Each segment is registered with CUDA independently, so shrink() and grow() only touch tail segments
-    /// in milliseconds without ever unregistering or copying existing head segments.
+    /// Segments up to the WDDM safe pin limit are CUDA-registered independently; segments above the pin limit
+    /// remain resident in physical RAM (Large Pages or VirtualLock) so later CUDA allocations never OOM.
     struct Segment {
         void* base = nullptr;
         uint64_t bytes = 0;
         bool large_pages = false;
         bool registered = false;
+        bool locked = false;
     };
     struct Segmented {};
     bool segmented = false;
+    bool pin_refused = false;
     uint64_t segment_bytes = 0;
+    uint64_t pin_limit = 0;
+    uint64_t mem_floor_bytes = 0;
+    uint64_t lp_last_err = 0;
     std::vector<Segment> segments;
-    PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented);
+    PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented, uint64_t mem_floor = 0);
 
     /// Dynamic RAM: reserve `reserve_bytes` of virtual address space on normal 4 KiB pages (zero physical commit for
     /// the tail), commit and CUDA-pin only `initial_bytes` now, so shrink() and grow() can adjust physical RAM in place

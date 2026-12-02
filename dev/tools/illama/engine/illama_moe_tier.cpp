@@ -2155,7 +2155,8 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
         if (im_->cfg.dynamic_arena && im_->cfg.pin && reserve_bytes > 0) {
             constexpr uint64_t kAlign2M = 2ull << 20;
             const uint64_t seg_bytes = std::max<uint64_t>(64ull << 20, ((uint64_t) im_->blob + kAlign2M - 1) / kAlign2M * kAlign2M);
-            gp.arena.owner.reset(new illama::core::PinnedArena(0, reserve_bytes, seg_bytes, illama::core::PinnedArena::Segmented{}));
+            const uint64_t mem_floor = (uint64_t) (std::max(0.0, im_->cfg.mem_floor_gib) * 1073741824.0) + (512ull << 20);
+            gp.arena.owner.reset(new illama::core::PinnedArena(0, reserve_bytes, seg_bytes, illama::core::PinnedArena::Segmented{}, mem_floor));
             if (gp.arena.owner->valid()) {
                 gp.arena.base = gp.arena.owner->base;
                 gp.arena.pinned = true;
@@ -2227,9 +2228,12 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
             plan_in.push_back(cur_off);
             cur_off += b;
         }
-        const uint64_t init_seg_bytes = first.empty() ? 0 : ((uint64_t) (cur_seg + 1) * kSegBytes);
+        const uint64_t need_segs = first.empty() ? 0 : (uint64_t) (cur_seg + 1);
+        const uint64_t cap_segs = cap_bytes / kSegBytes;
+        const uint64_t init_seg_bytes = std::min(need_segs, cap_segs) * kSegBytes;
         const uint64_t res = std::max(init_seg_bytes, reserve_bytes);
-        gp.arena.owner.reset(new illama::core::PinnedArena(init_seg_bytes, res, kSegBytes, illama::core::PinnedArena::Segmented{}));
+        gp.arena.owner.reset(new illama::core::PinnedArena(
+            init_seg_bytes, res, kSegBytes, illama::core::PinnedArena::Segmented{}, reserve + runway));
         const size_t got_segs = gp.arena.owner->segments.size();
         // If WDDM or RAM stopped segment registration partway, keep every expert that fits in the allocated segments.
         size_t keep = 0;
@@ -6272,10 +6276,13 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
             it.in_seg = cur_off;
             cur_off += it.bytes;
         }
-        const uint64_t need_seg_bytes = (uint64_t) (cur_seg + 1) * seg_sz;
+        uint64_t need_seg_bytes = (uint64_t) (cur_seg + 1) * seg_sz;
+        const uint64_t max_seg_bytes = o.capacity + (max_add_bytes / seg_sz) * seg_sz;
+        if (need_seg_bytes > max_seg_bytes) need_seg_bytes = max_seg_bytes;
+        o.mem_floor_bytes = reserve + runway;
         std::string why;
         if (need_seg_bytes > o.capacity) {
-            // grow() adds 2 MiB Large-Page segments one by one and keeps partial progress if WDDM caps out.
+            // grow() adds 2 MiB Large-Page segments one by one while respecting WDDM pin cap and RAM floor.
             (void) o.grow(need_seg_bytes, why);
         }
         const size_t got_segs = o.segments.size();

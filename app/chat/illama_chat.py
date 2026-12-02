@@ -1185,6 +1185,10 @@ HTML = r"""
     .model-run-settings{display:grid;gap:10px;padding:12px;background:var(--panel2);border:1px solid var(--border);border-radius:12px;box-shadow:inset 0 1px 0 var(--edge-highlight)}
     .model-run-settings[hidden]{display:none}
     .model-run-settings .run-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding-bottom:8px;border-bottom:1px solid var(--border);font-size:13px}
+    .model-run-settings .run-head-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+    .model-run-settings .run-apply-btn,.model-run-settings .run-reset-btn{min-height:28px;padding:4px 11px;border-radius:8px;font-size:12px;font-weight:700;cursor:pointer;border:1px solid var(--border-strong);background:var(--panel-inset);color:var(--text)}
+    .model-run-settings .run-apply-btn.dirty{background:var(--accent);border-color:var(--accent);color:#fff}
+    .model-run-settings .run-apply-btn:disabled,.model-run-settings .run-reset-btn:disabled{opacity:.45;cursor:default}
     .model-run-settings .hint{font-size:12px;color:var(--muted)}
     .model-run-settings .run-status-badge:not(:empty){padding:2px 9px;border-radius:999px;background:var(--action-bg);border:1px solid var(--border-strong);color:var(--accent);font-weight:600;font-size:11.5px}
     .run-section{display:grid;gap:7px}
@@ -2639,15 +2643,22 @@ keepScrollToggle.addEventListener("change", saveCurrentChat);
 webSearchToggle.addEventListener("change", () => { updateSettingsSummary(); saveCurrentChat(); });
 mathToolsToggle.addEventListener("change", saveCurrentChat);
 themeSelect.addEventListener("change", () => applyTheme(themeSelect.value));
+let chatCtxDirty = false;
+function markChatCtxDirty() {
+  if (!(modelSelect.value || "").startsWith("illama/")) return;
+  chatCtxDirty = true;
+  if (typeof window.__markRunSettingsDirty === "function") window.__markRunSettingsDirty("컨텍스트 변경됨 · 적용을 눌러 반영");
+  else setStatus("컨텍스트 저장됨 · 실행 설정의 적용 버튼을 누르면 반영됩니다");
+}
 inputCtxInput.addEventListener("change", async () => {
   normalizeContextInputs();
   await saveCurrentChat();
-  await applyChatContext();
+  markChatCtxDirty();
 });
 numPredictInput.addEventListener("change", async () => {
   normalizeContextInputs();
   await saveCurrentChat();
-  await applyChatContext();
+  markChatCtxDirty();
 });
 systemPromptInput.addEventListener("input", updateSettingsSummary);
 systemPromptInput.addEventListener("change", () => { updateSettingsSummary(); saveCurrentChat(); });
@@ -2722,9 +2733,14 @@ function renderRunSettings(view) {
   };
   const head = document.createElement("div"); head.className = "run-head";
   const title = document.createElement("strong"); title.textContent = (view.preset_settings?.distributed ? "분산 프리셋 설정 · " : "실행 설정 · ") + modelSelect.selectedOptions[0]?.textContent;
+  const actions = document.createElement("div"); actions.className = "run-head-actions";
   const note = document.createElement("span"); note.className = "hint run-status-badge"; note.setAttribute("role", "status");
   note.textContent = "";
-  head.append(title, note);
+  const resetBtn = document.createElement("button"); resetBtn.type = "button"; resetBtn.className = "run-reset-btn"; resetBtn.textContent = "되돌리기"; resetBtn.disabled = !chatCtxDirty;
+  const applyBtn = document.createElement("button"); applyBtn.type = "button"; applyBtn.className = "run-apply-btn"; applyBtn.textContent = "적용"; applyBtn.disabled = !chatCtxDirty;
+  if (chatCtxDirty) { applyBtn.classList.add("dirty"); note.textContent = "컨텍스트 변경됨 · 적용을 눌러 반영"; }
+  actions.append(note, resetBtn, applyBtn);
+  head.append(title, actions);
   const parts = [head];
 
   const onOff = (key, value, dflt) => {
@@ -2831,8 +2847,17 @@ function renderRunSettings(view) {
   }
 
   // PC · 구간별 실행 설정은 PC·모델 관리 > 상태·메모리 상단 PC 목록으로 통합되었습니다.
-  // saved on every change, keeping the model's other saved settings as they are
-  const save = async (changed) => {
+  // Explicit Apply button: edit multiple settings freely without triggering immediate model reloads.
+  let formDirty = false;
+  const setDirty = (msg) => {
+    formDirty = true;
+    applyBtn.disabled = false;
+    applyBtn.classList.add("dirty");
+    resetBtn.disabled = false;
+    if (!save.busy) note.textContent = msg || "변경됨 · 적용을 눌러 반영";
+  };
+  window.__markRunSettingsDirty = (msg) => setDirty(msg);
+  const save = async () => {
     const settings = {...own};
     if(view.preset_settings?.distributed){for(const kind of ['mtp','mmproj','engram','rank'])delete settings[kind+'-module'];delete settings['stage-settings'];}
     for (const el of runSettingsBox.querySelectorAll("[data-k]")) {
@@ -2846,9 +2871,11 @@ function renderRunSettings(view) {
       for (const el of runSettingsBox.querySelectorAll("[data-dist-mod]")) {
         if (!el.disabled) distMods[el.dataset.distMod] = el.value;
       }
-      if (changed.matches("[data-dist-engram]") && !changed.disabled) {
-        distMods.engram = {[changed.dataset.distEngram]: changed.value};
+      const engramMap = {};
+      for (const el of runSettingsBox.querySelectorAll("[data-dist-engram]")) {
+        if (!el.disabled) engramMap[el.dataset.distEngram] = el.value;
       }
+      if (Object.keys(engramMap).length) distMods.engram = engramMap;
       const rankMap = {};
       for (const el of runSettingsBox.querySelectorAll("[data-dist-rank]")) {
         if (!el.disabled) rankMap[el.dataset.distRank] = el.value;
@@ -2861,9 +2888,14 @@ function renderRunSettings(view) {
     const controls=[...runSettingsBox.querySelectorAll('[data-k],[data-dist-mod],[data-dist-engram],[data-dist-rank]')];
     const wasDisabled = controls.map(el => el.disabled);
     controls.forEach(el=>el.disabled=true);
+    applyBtn.disabled = true; resetBtn.disabled = true;
     note.textContent = "저장 중…";
     try {
-      const result=await runSettingsRequest({model:"illama/"+view.model,settings});
+      const ctxWasDirty = chatCtxDirty;
+      let result = {reload: false, reload_pending: false, module_error: null};
+      if (formDirty) {
+        result = await runSettingsRequest({model:"illama/"+view.model,settings});
+      }
       if(result.reload) {
         note.textContent="설정 적용 중 · 모델 재적재…";
         const deadline=Date.now()+1100000;
@@ -2874,15 +2906,24 @@ function renderRunSettings(view) {
           await new Promise(resolve=>setTimeout(resolve,600));
         }
       }
+      if (ctxWasDirty) {
+        chatCtxDirty = false;
+        if (!result.reload) await applyChatContext();
+      }
+      formDirty = false;
       if(modelSelect.value!=="illama/"+view.model)return;
       renderRunSettings(await runSettingsRequest({model:"illama/"+view.model}));
       runSettingsBox.querySelector('[role=status]').textContent=result.module_error?
         result.module_error:result.reload_pending?
-        '저장됨 · 다음 응답에서 재적재':result.reload?'저장 및 모델 재적재 완료':'저장됨';
-    } catch(error) {note.textContent=error.message;}
+        '저장됨 · 다음 응답에서 재적재':(result.reload||ctxWasDirty)?'저장 및 모델 재적재 완료':'저장됨';
+    } catch(error) {note.textContent=error.message; applyBtn.disabled=false; resetBtn.disabled=false;}
     finally {save.busy=false;controls.forEach((el,i)=>el.disabled=wasDisabled[i]);}
   };
-  runSettingsBox.onchange = event => { if(event.target.matches("[data-k],[data-dist-mod],[data-dist-engram],[data-dist-rank]")) save(event.target); };
+  applyBtn.onclick = () => { if (!save.busy && (formDirty || chatCtxDirty)) save(); };
+  resetBtn.onclick = () => { if (!save.busy) { chatCtxDirty = false; renderRunSettings(view); } };
+  const onEdit = event => { if (event.target.matches("[data-k],[data-dist-mod],[data-dist-engram],[data-dist-rank]")) setDirty("변경됨 · 적용을 눌러 반영"); };
+  runSettingsBox.oninput = onEdit;
+  runSettingsBox.onchange = onEdit;
   runSettingsBox.replaceChildren(...parts); runSettingsBox.hidden = false;
 }
 

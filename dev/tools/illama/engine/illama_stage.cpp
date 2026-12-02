@@ -963,7 +963,8 @@ public:
         // One boundary for this request; every stage computes the same chunks (each Step carries its count).
         const int raw_cut = m_.prefix_columns((int) tids.size(), fresh);
         const int cut = raw_cut / effective * effective;
-        static const bool overlap = std::getenv("ILLAMA_CLUSTER_NO_OVERLAP") == nullptr;
+        const char * no_ov_env = std::getenv("ILLAMA_CLUSTER_NO_OVERLAP");
+        const bool overlap = !(no_ov_env && no_ov_env[0] == '1');
         auto reported = began;
         for (int p = 0; p < (int) tids.size();) {
             const bool prefix = p < cut;

@@ -636,6 +636,9 @@ PinnedArena::~PinnedArena() {
                     cudaHostUnregister(seg.base);
                     (void) cudaGetLastError();
                 }
+                if (seg.locked) {
+                    illama::platform::unlock_resident(seg.base, seg.bytes);
+                }
                 release(seg.base, seg.bytes);
             }
         }
@@ -643,6 +646,7 @@ PinnedArena::~PinnedArena() {
         base = nullptr;
         capacity = 0;
         registered_bytes = 0;
+        locked_bytes = 0;
         return;
     }
     if (base && by_need) {
@@ -670,8 +674,31 @@ PinnedArena::~PinnedArena() {
 }
 
 namespace {
-bool alloc_pinned_segment(uint64_t seg_bytes, PinnedArena::Segment& seg, std::string& why) {
+uint64_t avail_physical_bytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t) ms.ullAvailPhys : 0;
+#else
+    if (std::FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            unsigned long long kb = 0;
+            if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                std::fclose(f);
+                return (uint64_t) kb * 1024ull;
+            }
+        }
+        std::fclose(f);
+    }
+    return 0;
+#endif
+}
+
+bool alloc_pinned_segment(uint64_t seg_bytes, bool allow_pin, PinnedArena::Segment& seg,
+                          std::string& why, bool& pin_failed, uint64_t& lp_err) {
     seg = {};
+    pin_failed = false;
     if (seg_bytes == 0) return false;
 #ifdef _WIN32
     static std::once_flag lp_priv_once;
@@ -696,6 +723,8 @@ bool alloc_pinned_segment(uint64_t seg_bytes, PinnedArena::Segment& seg, std::st
             seg.base = p;
             seg.bytes = (uint64_t) lbytes;
             seg.large_pages = true;
+        } else if (lp_err == 0) {
+            lp_err = (uint64_t) GetLastError();
         }
     }
     if (!p) {
@@ -718,6 +747,8 @@ bool alloc_pinned_segment(uint64_t seg_bytes, PinnedArena::Segment& seg, std::st
             seg.base = p;
             seg.bytes = seg_bytes;
             seg.large_pages = true;
+        } else if (lp_err == 0) {
+            lp_err = (uint64_t) errno;
         }
     }
     if (p == MAP_FAILED) {
@@ -731,48 +762,86 @@ bool alloc_pinned_segment(uint64_t seg_bytes, PinnedArena::Segment& seg, std::st
         seg.large_pages = false;
     }
 #endif
-    const cudaError_t e = cudaHostRegister(seg.base, (size_t) seg.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
-    if (e != cudaSuccess) {
-        why = std::string("cudaHostRegister(") + std::to_string(seg.bytes >> 20) + " MiB, " +
-              (seg.large_pages ? "large pages" : "4 KB pages") + ") failed (" + cudaGetErrorString(e) + ")";
-        (void) cudaGetLastError();
-        release(seg.base, seg.bytes);
-        seg = {};
-        return false;
+    if (allow_pin) {
+        const cudaError_t e = cudaHostRegister(seg.base, (size_t) seg.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        if (e == cudaSuccess) {
+            seg.registered = true;
+        } else {
+            (void) cudaGetLastError();
+            pin_failed = true;
+        }
     }
-    seg.registered = true;
+    if (!seg.registered && !seg.large_pages) {
+        const char* lock_env = std::getenv("ILLAMA_ARENA_LOCK");
+        if (lock_env == nullptr || std::string(lock_env) != "0") {
+            const illama::platform::LockResult lr = illama::platform::lock_resident(seg.base, seg.bytes);
+            seg.locked = lr.ok;
+        }
+    }
     return true;
 }
 
 void update_segmented_note(PinnedArena& a) {
-    size_t lp = 0, np = 0;
+    size_t lp = 0, np = 0, pinned = 0;
     for (const auto& s : a.segments) {
         if (s.large_pages) ++lp;
         else ++np;
+        if (s.registered) ++pinned;
     }
     a.backing = (lp > 0 && np == 0) ? PageBacking::LargePages : PageBacking::NormalPages;
     a.note = "segmented pinned (" + std::to_string(a.segments.size()) + " x " +
              std::to_string(a.segment_bytes >> 20) + " MiB = " + std::to_string(a.capacity >> 20) + " MiB; " +
-             std::to_string(lp) + " large-page, " + std::to_string(np) + " 4KB-page segments)";
+             std::to_string(pinned) + " pinned=" + std::to_string(a.registered_bytes >> 20) + " MiB";
+    if (a.pin_limit > 0) a.note += "/" + std::to_string(a.pin_limit >> 20) + " MiB cap";
+    a.note += ", " + std::to_string(lp) + " large-page, " + std::to_string(np) + " 4KB-page";
+    if (np > 0 && a.lp_last_err != 0) a.note += ", lp_err=" + std::to_string(a.lp_last_err);
+    a.note += ")";
 }
 }  // namespace
 
-PinnedArena::PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented) {
+PinnedArena::PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented, uint64_t mem_floor) {
     constexpr uint64_t kAlign2M = 2ull << 20;
-    if (seg_bytes < (64ull << 20)) seg_bytes = 256ull << 20;
+    if (seg_bytes < (64ull << 20)) seg_bytes = 64ull << 20;
     seg_bytes = (seg_bytes + kAlign2M - 1) / kAlign2M * kAlign2M;
     segmented = true;
     segment_bytes = seg_bytes;
+    mem_floor_bytes = mem_floor;
+    const int env_gib = arena_pin_cap_gib();
+    if (env_gib > 0) {
+        pin_limit = (uint64_t) env_gib << 30;
+    }
+#ifdef _WIN32
+    // WDDM charges cudaHostRegister to the GPU's shared (non-local) memory budget.
+    // Leaving >= 4 GiB headroom prevents later ggml-cuda / VRAM allocations from hitting CUDA OOM (#243).
+    if (pin_limit == 0 && env_gib != 0) {
+        uint64_t lim = 0;
+        std::string lim_why;
+        if (sliced_pin_limit(lim, lim_why) && lim > 0) pin_limit = lim;
+        else pin_limit = 26ull << 30;
+    }
+#endif
     const uint64_t max_aligned = std::max(initial_bytes, max_bytes);
     reserved_capacity = max_aligned ? ((max_aligned + seg_bytes - 1) / seg_bytes * seg_bytes) : seg_bytes;
     const size_t init_segs = initial_bytes ? (size_t) ((initial_bytes + seg_bytes - 1) / seg_bytes) : 0;
     std::string why;
     for (size_t i = 0; i < init_segs; ++i) {
+        if (mem_floor_bytes > 0) {
+            const uint64_t av = avail_physical_bytes();
+            if (av > 0 && av < mem_floor_bytes + seg_bytes) {
+                why = "RAM reserve reached (" + std::to_string(av >> 20) + " MiB avail < " +
+                      std::to_string((mem_floor_bytes + seg_bytes) >> 20) + " MiB needed)";
+                break;
+            }
+        }
+        const bool allow_pin = !pin_refused && (pin_limit == 0 || registered_bytes + seg_bytes <= pin_limit);
         Segment s;
-        if (!alloc_pinned_segment(seg_bytes, s, why)) break;
+        bool pfail = false;
+        if (!alloc_pinned_segment(seg_bytes, allow_pin, s, why, pfail, lp_last_err)) break;
+        if (pfail) pin_refused = true;
         segments.push_back(s);
         capacity += s.bytes;
-        registered_bytes += s.bytes;
+        if (s.registered) registered_bytes += s.bytes;
+        if (s.locked) locked_bytes += s.bytes;
     }
     base = segments.empty() ? nullptr : segments[0].base;
     update_segmented_note(*this);
@@ -848,11 +917,16 @@ bool PinnedArena::shrink(uint64_t keep, std::string& why) {
                     cudaHostUnregister(seg.base);
                     (void) cudaGetLastError();
                 }
+                if (seg.locked) {
+                    illama::platform::unlock_resident(seg.base, seg.bytes);
+                }
                 release(seg.base, seg.bytes);
             }
             capacity = capacity >= seg.bytes ? capacity - seg.bytes : 0;
-            registered_bytes = registered_bytes >= seg.bytes ? registered_bytes - seg.bytes : 0;
+            if (seg.registered) registered_bytes = registered_bytes >= seg.bytes ? registered_bytes - seg.bytes : 0;
+            if (seg.locked) locked_bytes = locked_bytes >= seg.bytes ? locked_bytes - seg.bytes : 0;
         }
+        if (pin_limit == 0 || registered_bytes < pin_limit) pin_refused = false;
         base = segments.empty() ? nullptr : segments[0].base;
         update_segmented_note(*this);
         return true;
@@ -902,11 +976,22 @@ bool PinnedArena::grow(uint64_t want, std::string& why) {
         const size_t before_segs = segments.size();
         std::string last_err;
         while (segments.size() < want_segs) {
+            if (mem_floor_bytes > 0) {
+                const uint64_t av = avail_physical_bytes();
+                if (av > 0 && av < mem_floor_bytes + segment_bytes) {
+                    last_err = "RAM reserve reached (" + std::to_string(av >> 20) + " MiB avail)";
+                    break;
+                }
+            }
+            const bool allow_pin = !pin_refused && (pin_limit == 0 || registered_bytes + segment_bytes <= pin_limit);
             Segment seg;
-            if (!alloc_pinned_segment(segment_bytes, seg, last_err)) break;
+            bool pfail = false;
+            if (!alloc_pinned_segment(segment_bytes, allow_pin, seg, last_err, pfail, lp_last_err)) break;
+            if (pfail) pin_refused = true;
             segments.push_back(seg);
             capacity += seg.bytes;
-            registered_bytes += seg.bytes;
+            if (seg.registered) registered_bytes += seg.bytes;
+            if (seg.locked) locked_bytes += seg.bytes;
         }
         base = segments.empty() ? nullptr : segments[0].base;
         update_segmented_note(*this);

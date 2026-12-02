@@ -302,14 +302,15 @@ struct Stage {
             // so mem_available_bytes() reflects the true RAM available for the pinned expert arena.
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 #endif
-            const double avail = std::floor((double) moe_sys::mem_available_bytes() / 1073741824.0);
-            // dynamic RAM also leaves the first prompt's pinned host buffers, so that prompt need not shrink the arena
-            const double fits = std::max(0.0, avail - std::ceil(a.ram_margin) - (a.ram_dynamic ? std::ceil(host_gib) : 0.0));
+            const double avail = (double) moe_sys::mem_available_bytes() / 1073741824.0;
+            const double async_ram = async_ram_headroom(a);
+            // Leave the user's FINAL remaining RAM margin PLUS async pipelining / prompt host buffers.
+            const double fits = std::max(0.0, std::floor((avail - a.ram_margin - (a.ram_dynamic ? host_gib : 0.0) - async_ram) * 4.0) / 4.0);
             if (avail > 0 && a.arena > fits) {
                 mc.arena_gib = fits;
                 if (!a.ram_dynamic) mc.max_arena_gib = fits;
-                std::fprintf(stderr, "cluster: RAM arena %.1f GiB -> %.0f GiB (%.0f GiB available, RAM margin %.2f GiB, reserve %.1f GiB)\n",
-                             a.arena, fits, avail, a.ram_margin, mc.max_arena_gib);
+                std::fprintf(stderr, "cluster: RAM arena %.1f GiB -> %.2f GiB (%.2f GiB available, final RAM margin %.2f GiB, async/host headroom %.2f GiB, reserve %.1f GiB)\n",
+                             a.arena, fits, avail, a.ram_margin, (a.ram_dynamic ? host_gib : 0.0) + async_ram, mc.max_arena_gib);
             }
         }
         mc.slots = 0; mc.slot_gib = std::max(0.0, a.slots); mc.no_cache = a.slots == 0;
@@ -366,15 +367,29 @@ struct Stage {
         require(tier->seed_from_ranked(ranking, err), err);
         if(!a.cpu)cache_gib=tier->cache_gib();
         if (!a.cpu) dense->set_oom_hook([this] { return give_vram(); });
+        // Enforce the user's FINAL remaining VRAM margin after dense + KV + expert cache + CUDA context are all allocated.
+        if (!a.cpu && a.vram_dynamic && cache_gib > 0) {
+            const double vfree = free_gib();
+            if (const double vdef = a.margin - vfree; vdef > 0.05) {
+                resize_cache(std::max(0.0, cache_gib - vdef - 0.25), "post-load margin");
+            }
+        }
 #ifdef _WIN32
         if (!a.cpu && a.ram_dynamic) {
-            // Trim stale read-only GGUF mmap pages after dense + VRAM expert seed before checking spare RAM.
+            // Trim stale read-only GGUF mmap pages after dense + VRAM expert seed before checking final RAM margin.
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
         }
 #endif
-        if (!a.cpu && a.ram_dynamic && tier->file_tier() > 0) {
-            const double spare = ram_available_gib() - a.ram_margin - std::ceil(host_gib);
-            if (spare >= 1.5) grow_ram(spare, "post-load");
+        if (!a.cpu && a.ram_dynamic) {
+            const double avail_now = ram_available_gib();
+            const double async_ram = async_ram_headroom(a);
+            const double ram_def = a.ram_margin - avail_now;
+            if (ram_def > 0.05 && tier->arena_gib() > 0) {
+                shrink_ram(ram_def, "post-load margin");
+            } else if (tier->file_tier() > 0) {
+                const double spare = avail_now - a.ram_margin - host_gib - async_ram;
+                if (spare >= 1.5) grow_ram(spare, "post-load");
+            }
         }
         std::fprintf(stderr, "cluster: %s layers [%d,%d), Q8 KV capacity %d, RAM budget %.1f GiB, GPU expert budget %.2f GiB, dynamic VRAM %s\n%s\n",
                      a.role.c_str(), lo, hi, a.capacity, a.arena, mc.slot_gib, a.vram_dynamic ? "on" : "off", dense->vram_ledger().c_str());
@@ -551,6 +566,18 @@ struct Stage {
     // tail returns to the OS.  When entering decode or after passes with spare RAM above margin, grow_ram expands the
     // resizable VA in place and pulls highest-ranked SSD experts into RAM without moving existing slots.
     static double ram_available_gib() { return (double) moe_sys::mem_available_bytes() / 1073741824.0; }
+    static double async_ram_headroom(const Options& o) {
+        const char* no_ov = std::getenv("ILLAMA_CLUSTER_NO_OVERLAP");
+        const bool overlap_on = !(no_ov && no_ov[0] == '1');
+        const char* sa = std::getenv("ILLAMA_PREFILL_STREAM_AHEAD");
+        const bool stream_ahead = !(sa && sa[0] == '0');
+        const char* akv = std::getenv("ILLAMA_CLUSTER_ASYNC_KV");
+        const bool async_kv = o.async_copy || (akv && akv[0] == '1');
+        double extra = 0.0;
+        if (o.chunk_prefetch) extra += std::max(0.0, o.chunk_prefetch_gib);
+        if (overlap_on || stream_ahead || async_kv) extra += 1.0;
+        return extra;
+    }
     void shrink_ram(double deficit, const char * why) {
         const double have = tier->arena_gib();
         if (deficit <= 0 || have <= 0) return;
@@ -602,7 +629,7 @@ struct Stage {
         static const bool ram_log = std::getenv("ILLAMA_RAM_LOG") != nullptr;
         if (ram_log) std::fprintf(stderr, "ram: pass n=%d available %.2f GiB, needs %.2f GiB, arena %.2f GiB\n", n, avail, need, tier->arena_gib());
         const double deficit = options.ram_margin + need - avail;
-        if (deficit >= (need > 0 ? 0.25 : 1.0)) {
+        if (deficit >= 0.25) {
             shrink_ram(deficit, "prompt buffers");
         } else if (n == 1 && ram_prompt_seen) {
             ram_prompt_seen = false;
@@ -610,7 +637,7 @@ struct Stage {
             SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
 #endif
             avail = ram_available_gib();
-            const double spare = avail - options.ram_margin;
+            const double spare = avail - options.ram_margin - async_ram_headroom(options);
             if (spare >= 1.5) grow_ram(spare, "decode");
         }
         ram_before = n > 1 && !host_ready ? ram_available_gib() : -1;
@@ -620,14 +647,13 @@ struct Stage {
         const double avail = ram_available_gib();
         if (ram_before >= 0) { host_gib = std::max(0.25, ram_before - avail); host_ready = true; ram_before = -1; }
         const double deficit = options.ram_margin - avail;
-        // Require a 1.0 GiB deadband before shrinking so OS/file-cache fluctuations
-        // do not ratchet the pinned RAM arena down turn after turn.
-        if (deficit >= 1.0) {
+        // Enforce the user's FINAL remaining RAM margin strictly.
+        if (deficit >= 0.25) {
             shrink_ram(deficit, "after pass");
         } else if (last_n == 1 && tier && tier->file_tier() > 0) {
             const auto now = std::chrono::steady_clock::now();
             if (now - last_ram_grow >= std::chrono::seconds(10)) {
-                const double spare = avail - options.ram_margin;
+                const double spare = avail - options.ram_margin - async_ram_headroom(options);
                 if (spare >= 2.0) grow_ram(spare, "after pass");
             }
         }
