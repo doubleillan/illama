@@ -1,36 +1,31 @@
 # AGENTS.md
 
-Strata runs the Qwen3.8-Flash-Next mixture-of-experts model (and its Coder, Swift 1.5 and Unsloth variants) on a
-normal PC: one NVIDIA or AMD graphics card plus system RAM, on Windows or Linux. It has a C++/CUDA/HIP engine
-(`src/`, `include/`), a Python server with an OpenAI- and Anthropic-compatible API and a web app (`serve/`), and a
-one-click installer (`setup.py`, started by `START-HERE.bat` / `setup.sh`).
+`illama` is a unified Windows local and multi-PC distributed LLM inference system combining a C++/CUDA engine (`engine/`, `dev/tools/illama/engine/`, `dev/tools/vision/`), a Python cluster manager and OpenAI-compatible API server (`dev/tools/illama/cluster/`, `app/`), and a single integrated binary (`bin/illama.exe`).
 
-## Installing Strata for a user
+## Project Naming & Core Rules
 
-Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**: check the PC, pick the model by RAM, run setup non-interactively,
-start and verify the server, and connect the user's apps. Never expose the server beyond `127.0.0.1` without
-`--api-key`. As an alternative to shell commands, Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md))
-offers the same steps as tools.
+- Always name the unified engine **`illama`** (never `strata`, `kllama`, `ds41`, or `ds4_` in new code, logs, UI, or docs).
+- Do **not** add `strata.*` GGUF metadata fallback keys in code; legacy models are migrated in place with `patch_illama_models.py`.
+- Preserve backward-compatible on-disk format identifiers that existing user models/checkpoints depend on (`illama.v41.partial_layers`, `illama.v41.expert_tiers`, `DS41PFX2`, `DS41CONV1`, vendored `ggml_dsv41_*` ops, and upstream `llama.cpp` C APIs in `engine/deps/illama/`).
+- **Never kill a user-running `illama.exe` process without explicit permission.** Replace `bin/illama.exe` via NTFS rename hot-swap (`os.rename(dst, bak)` then `os.rename(tmp, dst)`).
 
-## Working on the code
+## Repository Layout
 
-- How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and
-  the [paper](docs/paper/Strata-Paper.pdf).
-- AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md).
-- Setup's own tests run without a GPU or downloads: `python tools/test_setup_<name>.py` (for example
-  `tools/test_setup_amd.py`, `tools/test_setup_choices.py`).
-- Keep the docs' style: plain words, measured numbers with what they were measured on, no claims without a
-  measurement.
+- `engine/include/`, `engine/src/`: Core C++/CUDA runtime (`PinnedArena`, `ExpertCache`, kernels, prefill, native driver).
+- `engine/deps/illama/`: Vendored `llama.cpp` + `ggml` tree (compiled into `illama.exe` when `-DILLAMA_WITH_LLAMA=ON`).
+- `dev/tools/illama/engine/`: Unified entrypoint (`illama_main.cpp`), 3-tier MoE engine (`illama_moe_tier.{hpp,cpp}`), distributed stage runner (`illama_stage*.cpp`, `moe_cluster_stage.hpp`), and CMake definitions (`illama_engine.cmake`).
+- `dev/tools/vision/illama_vision.cpp`: Built-in `illama vision` multimodal encoder.
+- `dev/tools/illama/cluster/`: Multi-PC manager (`pc_connect.py`), engine launcher (`engines.py`), preset/sampler config (`preset_sampler.py`, `illama_engine.py`), vision lifecycle.
+- `app/`: Local web chat UI and serve utilities.
+- `scripts/`: Setup, build, diagnostics, Git updater (`UPDATE-GIT.bat`, `update_from_git.py`), and binary release packager (`publish_release_zip.py`).
+- Gitignored local directories: `bin/`, `build/`, `dist/`, `models/`, `connection-data/`, `runtime/`, `.venv-client/`, `experiments/`, `update_binary_source.txt`.
 
-## Contributing a change or report
+## Build & Verification
 
-- Search the open issues and pull requests first, and add to a thread that already covers your point.
-- Open an issue with the form that fits (bug report, feature request or question).
-- One change per pull request. Say what it changes and what it leaves alone.
-- A new feature is opt-in, and the default path stays byte-identical to the last release. Say how you checked.
-- Build every backend a file touches (CUDA, HIP, SYCL) before asking for review.
-- Change a default only where you measured it faster, and show the numbers with what they were measured on.
-- A report from hardware the maintainers do not have is welcome. Follow
-  [docs/COMMUNITY_BENCHMARKS.md](docs/COMMUNITY_BENCHMARKS.md), compare against a same-day run of the build you are
-  testing, and say what you did not test.
-- Open test requests and the hardware that is wanted are listed in [docs/TEST_REQUESTS.md](docs/TEST_REQUESTS.md).
+- **Engine build** (Windows x64, MSVC 2022 + CUDA 13.2 + Ninja): see `README.md` for the exact CMake configure command, then run:
+  ```cmd
+  cmake --build build --target illama illama_stage -j 8
+  ```
+- **Binary release zip**: `python scripts/publish_release_zip.py` writes `dist/illama-bin-win-x64.zip` with `SHA256SUMS.txt`.
+- **Python syntax check**: `python -m py_compile <modified .py files>`.
+- **Keep docs and claims factual**: report measured numbers and actual verified test results only.

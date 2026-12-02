@@ -1,11 +1,11 @@
 일반 실행: 상위 폴더의 illama 실행.cmd
 
-Start-PC-Connect.cmd : illama 관리자 열기. 브라우저와 메뉴를 닫아도 백그라운드 관리자는 유지됩니다.
-START-HERE.bat      : 원본 Strata 설치 및 모델 실행
-SETUP.bat           : 원본 Strata 설정 및 모델 설치
-UPDATE.bat          : 원본 Strata 업데이트
-BENCH.bat           : 원본 Strata 성능 측정 (모델을 실행할 수 있습니다)
-build-win.bat       : 새 경로의 CUDA 엔진 빌드. --backend cpu로 CPU 검사, --jobs 4로 병렬 작업 수 지정
-ip-check.cmd        : Tailscale 및 IP 진단. 결과는 logs/진단/ip-check.txt에 저장됩니다.
+Start-PC-Connect.cmd   : illama 관리자 열기 (http://127.0.0.1:19440/). 창을 닫아도 백그라운드 관리자는 유지됩니다.
+UPDATE-GIT.bat         : GitHub(main)에서 최신 소스 동기화 + 구형 잔재 정리 + 릴리스 바이너리(illama.exe) 자동 핫스왑
+publish_release_zip.py : bin/illama.exe, bin/illama_stage.exe와 SHA256SUMS.txt를 dist/illama-bin-win-x64.zip으로 패키징
+build-win.bat          : CUDA/CPU 엔진 로컬 빌드 (--backend cuda|cpu, --jobs N)
+SETUP.bat              : 초기 실행 환경 설정
+ip-check.cmd           : Tailscale 및 IP 진단 (결과: logs/진단/ip-check.txt)
 
-설치·업데이트·성능 측정은 illama 관리자 화면을 여는 데 필요하지 않습니다.
+바이너리 자동 업데이트 경로는 상위 폴더의 update_binary_source.txt(Git 미추적)에 한 줄로 지정합니다.
+예) https://github.com/doubleillan/illama/releases/latest/download/illama-bin-win-x64.zip
