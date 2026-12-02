@@ -27,6 +27,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 BIN_DIR = ROOT / "bin"
 SOURCE_CFG = ROOT / "update_binary_source.txt"
+DEFAULT_REPO_URL = "https://github.com/doubleillan/illama.git"
+
+# Protected local/runtime directories that --reset-clean MUST NEVER delete.
+PROTECTED_CLEAN_EXCLUDES = [
+    "/models/",
+    "/runtime/",
+    "/connection-data/",
+    "/.venv-client/",
+    "/.venv/",
+    "/bin/",
+    "/logs/",
+    "/build/",
+    "/dist/",
+    "/experiments/",
+    "/update_binary_source.txt",
+]
 
 # Known legacy untracked remnants that git pull cannot delete automatically.
 # Never includes connection-data/, models/, .venv*, or runtime/cuda/.
@@ -83,12 +99,66 @@ def step_git_pull(remote: str, branch: str | None) -> None:
     print("  " + (out.splitlines()[-1] if out else "Up to date."))
 
 
-def step_cleanup_legacy() -> None:
+def step_git_reset_clean(remote: str, branch: str, repo_url: str, dry_run: bool) -> None:
+    print(f"[1/3] Clean-syncing repository to {remote}/{branch} (preserving models/runtime/connection-data/.venv-client/bin)...")
+    if not (ROOT / ".git").exists():
+        if dry_run:
+            print(f"  [DRY-RUN] Would initialize git and link {remote} -> {repo_url}")
+            return
+        run_git(["init"])
+        run_git(["remote", "add", remote, repo_url])
+    else:
+        r_url = run_git(["remote", "get-url", remote], check=False)
+        if r_url.returncode != 0:
+            if not dry_run:
+                run_git(["remote", "add", remote, repo_url])
+        elif r_url.stdout.strip() != repo_url and repo_url:
+            print(f"  Updating remote {remote}: {r_url.stdout.strip()} -> {repo_url}")
+            if not dry_run:
+                run_git(["remote", "set-url", remote, repo_url])
+
+    r_fetch = run_git(["fetch", "--prune", remote, branch], check=False)
+    if r_fetch.returncode != 0:
+        raise RuntimeError(f"git fetch failed:\n{(r_fetch.stderr or r_fetch.stdout).strip()}")
+
+    clean_args = ["clean", "-fdn" if dry_run else "-fd"]
+    for ex in PROTECTED_CLEAN_EXCLUDES:
+        clean_args.extend(["-e", ex])
+
+    if dry_run:
+        r_stat = run_git(["diff", "--stat", f"{remote}/{branch}"], check=False)
+        print("  [DRY-RUN] Diff vs remote:")
+        for ln in (r_stat.stdout or "").splitlines()[-15:]:
+            print("    " + ln)
+        r_clean = run_git(clean_args, check=False)
+        clean_out = (r_clean.stdout or "").strip()
+        print("  [DRY-RUN] Untracked items that would be removed:")
+        print("    " + (clean_out.replace("\n", "\n    ") if clean_out else "(none)"))
+        return
+
+    r_co = run_git(["checkout", "-f", "-B", branch, f"{remote}/{branch}"], check=False)
+    if r_co.returncode != 0:
+        raise RuntimeError(f"git checkout -f -B {branch} failed:\n{(r_co.stderr or r_co.stdout).strip()}")
+    run_git(["reset", "--hard", f"{remote}/{branch}"])
+    run_git(["branch", f"--set-upstream-to={remote}/{branch}", branch], check=False)
+
+    r_clean = run_git(clean_args, check=False)
+    if r_clean.returncode != 0:
+        raise RuntimeError(f"git clean failed:\n{(r_clean.stderr or r_clean.stdout).strip()}")
+    removed = [ln for ln in (r_clean.stdout or "").splitlines() if ln.strip()]
+    print(f"  Synced to {remote}/{branch}; removed {len(removed)} stale untracked item(s).")
+
+
+def step_cleanup_legacy(dry_run: bool = False) -> None:
     print("[2/3] Cleaning legacy untracked remnants...")
     removed = 0
     for rel in LEGACY_UNTRACKED_FILES:
         p = ROOT / rel
         if p.is_file():
+            if dry_run:
+                print(f"  [DRY-RUN DEL] {rel}")
+                removed += 1
+                continue
             try:
                 p.unlink()
                 print(f"  [DEL] {rel}")
@@ -98,6 +168,9 @@ def step_cleanup_legacy() -> None:
     for rel in LEGACY_EMPTY_DIRS:
         d = ROOT / rel
         if d.is_dir() and not any(d.iterdir()):
+            if dry_run:
+                print(f"  [DRY-RUN RMDIR] {rel}")
+                continue
             try:
                 d.rmdir()
                 print(f"  [RMDIR] {rel}")
@@ -222,18 +295,28 @@ def step_update_binaries(bin_source: str | None) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Update illama from Git + optional binary release source")
     ap.add_argument("--remote", default="origin", help="Git remote name (default: origin)")
-    ap.add_argument("--branch", default=None, help="Git branch to pull (default: current tracking branch)")
+    ap.add_argument("--branch", default=None, help="Git branch to pull (default: current tracking branch or main)")
+    ap.add_argument("--repo-url", default=DEFAULT_REPO_URL, help=f"Git repo URL for --reset-clean (default: {DEFAULT_REPO_URL})")
+    ap.add_argument("--reset-clean", action="store_true",
+                    help="Hard-sync all tracked/untracked source files to remote/branch while preserving models, runtime, connection-data, .venv-client, and bin")
+    ap.add_argument("--dry-run", action="store_true", help="Preview --reset-clean changes without deleting or modifying files")
     ap.add_argument("--no-pull", action="store_true", help="Skip git pull")
     ap.add_argument("--cleanup-only", action="store_true", help="Run legacy cleanup only")
     ap.add_argument("--bin-source", default=None, help="Binary source (gh:owner/repo, https://...zip, or local/LAN path)")
     args = ap.parse_args()
 
     try:
-        if not args.no_pull and not args.cleanup_only:
-            step_git_pull(args.remote, args.branch)
-        step_cleanup_legacy()
-        if not args.cleanup_only:
-            step_update_binaries(args.bin_source)
+        if args.reset_clean:
+            step_git_reset_clean(args.remote, args.branch or "main", args.repo_url, args.dry_run)
+            step_cleanup_legacy(dry_run=args.dry_run)
+            if not args.dry_run and not args.cleanup_only:
+                step_update_binaries(args.bin_source)
+        else:
+            if not args.no_pull and not args.cleanup_only:
+                step_git_pull(args.remote, args.branch)
+            step_cleanup_legacy(dry_run=args.dry_run)
+            if not args.cleanup_only and not args.dry_run:
+                step_update_binaries(args.bin_source)
         print("Done.")
         return 0
     except Exception as exc:

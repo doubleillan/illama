@@ -99,4 +99,5 @@ cmake --build build --target illama illama_stage -j 8
    ```
    *(Private 저장소는 `gh:doubleillan/illama`, 내부망 공유는 `\\MAIN-PC\illama-dist` 형식 지원)*
 3. **업데이트 실행**:
-   - **`scripts\UPDATE-GIT.bat`** 실행 → `git pull --ff-only` + 구형 untracked 잔재 정리 + `SHA256SUMS.txt` 검증 후 `bin\illama.exe` 자동 핫스왑
+   - 일반 업데이트: **`scripts\UPDATE-GIT.bat`** → `git pull --ff-only` + 구형 잔재 정리 + `SHA256SUMS.txt` 검증 후 `bin\illama.exe` 자동 핫스왑
+   - 구형 파일까지 한 번에 GitHub 기준으로 덮어쓰기(최초 정리/재설치): **`scripts\SYNC-CLEAN-GIT.bat`** → `models/`, `runtime/`, `connection-data/`, `.venv-client/`, `bin/`만 보존하고 나머지 파일을 `origin/main`과 100% 동일하게 동기화 (`--dry-run`으로 미리보기 가능)

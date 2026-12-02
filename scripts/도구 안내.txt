@@ -2,9 +2,10 @@
 
 Start-PC-Connect.cmd   : illama 관리자 열기 (http://127.0.0.1:19440/). 창을 닫아도 백그라운드 관리자는 유지됩니다.
 UPDATE-GIT.bat         : GitHub(main)에서 최신 소스 동기화 + 구형 잔재 정리 + 릴리스 바이너리(illama.exe) 자동 핫스왑
+SYNC-CLEAN-GIT.bat     : models/runtime/connection-data/.venv-client/bin만 보존하고 나머지 파일을 GitHub main 기준으로 강제 덮어쓰기·정리
 publish_release_zip.py : bin/illama.exe, bin/illama_stage.exe와 SHA256SUMS.txt를 dist/illama-bin-win-x64.zip으로 패키징
 build-win.bat          : CUDA/CPU 엔진 로컬 빌드 (--backend cuda|cpu, --jobs N)
-SETUP.bat              : 초기 실행 환경 설정
+SETUP.bat              : .venv-client 생성 및 requirements.txt 설치
 ip-check.cmd           : Tailscale 및 IP 진단 (결과: logs/진단/ip-check.txt)
 
 바이너리 자동 업데이트 경로는 상위 폴더의 update_binary_source.txt(Git 미추적)에 한 줄로 지정합니다.
