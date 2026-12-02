@@ -10,6 +10,8 @@ echo ====================================================================
 echo.
 
 set "PY=%CD%\.venv-client\Scripts\python.exe"
+if not exist "%PY%" set "PY=%CD%\.venv\Scripts\python.exe"
+if not exist "%PY%" set "PY=%CD%\runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
 
 "%PY%" "%CD%\scripts\update_from_git.py" --reset-clean %*

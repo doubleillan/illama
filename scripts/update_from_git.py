@@ -24,7 +24,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+_HERE = Path(__file__).resolve().parent
+ROOT = _HERE.parent if _HERE.name.lower() == "scripts" else Path.cwd().resolve()
 BIN_DIR = ROOT / "bin"
 SOURCE_CFG = ROOT / "update_binary_source.txt"
 DEFAULT_REPO_URL = "https://github.com/doubleillan/illama.git"
@@ -100,7 +101,10 @@ def step_git_pull(remote: str, branch: str | None) -> None:
 
 
 def step_git_reset_clean(remote: str, branch: str, repo_url: str, dry_run: bool) -> None:
-    print(f"[1/3] Clean-syncing repository to {remote}/{branch} (preserving models/runtime/connection-data/.venv-client/bin)...")
+    print(f"[1/3] Clean-syncing {ROOT} to {remote}/{branch} (preserving models/runtime/connection-data/.venv-client/bin)...")
+    markers = ("models", "runtime", "connection-data", "bin", "illama.py", "CMakeLists.txt")
+    if ROOT.name.lower() != "illama" and not any((ROOT / m).exists() for m in markers):
+        raise RuntimeError(f"Refusing --reset-clean outside an illama folder: {ROOT}")
     if not (ROOT / ".git").exists():
         if dry_run:
             print(f"  [DRY-RUN] Would initialize git and link {remote} -> {repo_url}")
