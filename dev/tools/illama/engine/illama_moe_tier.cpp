@@ -135,17 +135,30 @@ struct Arena {
     void* own_map = nullptr;        ///< ILLAMA_ARENA_PIN_AFTER: the mapping build_arena made (munmap in close)
     uint64_t own_bytes = 0;
     bool own_reg = false;           ///< ... and it is cudaHostRegister'ed
-    std::vector<int32_t> slot_of;   ///< (layer, expert) -> arena index, or -1
-    std::vector<uint64_t> off;      ///< arena index -> byte offset (blobs differ in size per layer; used + 1 entries)
+    std::vector<int32_t> slot_of;       ///< (layer, expert) -> arena index, or -1
+    std::vector<uint64_t> off;          ///< arena index -> cumulative logical byte offset (used + 1 entries)
+    std::vector<uint8_t*> slot_ptrs;    ///< segmented mode: exact pinned host pointer per slot
+    std::vector<uint32_t> slot_seg;     ///< segmented mode: segment index owning each slot
+    std::vector<uint64_t> slot_in_seg;  ///< segmented mode: byte offset within slot_seg[s]
     int64_t used = 0, blob = 0, file_tier = 0;
     int64_t n_layers = 0, n_experts = 0;
-    bool from_ranked = false;       ///< built from a routing profile (not just index order)
-    double seconds = 0.0;           ///< how long the fill took (the startup report wants this number)
+    bool from_ranked = false;           ///< built from a routing profile (not just index order)
+    double seconds = 0.0;               ///< how long the fill took (the startup report wants this number)
 
+    bool active() const { return base != nullptr || (owner && owner->segmented); }
+    bool is_segmented() const { return owner && owner->segmented; }
+    uint8_t* slot_ptr(int64_t slot) const {
+        if (slot < 0 || slot >= used) return nullptr;
+        if (!slot_ptrs.empty()) return slot_ptrs[(size_t) slot];
+        return base ? (uint8_t*) base + (size_t) off[(size_t) slot] : nullptr;
+    }
+    uint64_t slot_size(int64_t slot) const {
+        return (slot >= 0 && (size_t) (slot + 1) < off.size()) ? (off[(size_t) slot + 1] - off[(size_t) slot]) : 0;
+    }
     const uint8_t* ptr(int64_t layer, int64_t expert) const {
-        if (!base || layer < 0 || layer >= n_layers || expert < 0 || expert >= n_experts) return nullptr;
+        if (!active() || layer < 0 || layer >= n_layers || expert < 0 || expert >= n_experts) return nullptr;
         const int32_t s = slot_of[(size_t) (layer * n_experts + expert)];
-        return s < 0 ? nullptr : (const uint8_t*) base + (size_t) off[(size_t) s];
+        return s < 0 ? nullptr : slot_ptr(s);
     }
     void close() {
         owner.reset();
@@ -164,6 +177,9 @@ struct Arena {
         from_ranked = false;
         slot_of.clear();
         off.clear();
+        slot_ptrs.clear();
+        slot_seg.clear();
+        slot_in_seg.clear();
         used = file_tier = 0;
     }
 };
@@ -2137,7 +2153,9 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
     gp.arena.from_ranked = !ranked.empty();
     if (gp.arena.bytes == 0) {
         if (im_->cfg.dynamic_arena && im_->cfg.pin && reserve_bytes > 0) {
-            gp.arena.owner.reset(new illama::core::PinnedArena(0, reserve_bytes, illama::core::PinnedArena::Resizable{}));
+            constexpr uint64_t kAlign2M = 2ull << 20;
+            const uint64_t seg_bytes = std::max<uint64_t>(64ull << 20, ((uint64_t) im_->blob + kAlign2M - 1) / kAlign2M * kAlign2M);
+            gp.arena.owner.reset(new illama::core::PinnedArena(0, reserve_bytes, seg_bytes, illama::core::PinnedArena::Segmented{}));
             if (gp.arena.owner->valid()) {
                 gp.arena.base = gp.arena.owner->base;
                 gp.arena.pinned = true;
@@ -2190,27 +2208,50 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
     if (pin_after) {
         // registered after the fill below
     } else if (im_->cfg.pin && im_->cfg.dynamic_arena) {
-        const uint64_t res = std::max(gp.arena.bytes, reserve_bytes);
-        gp.arena.owner.reset(new illama::core::PinnedArena(gp.arena.bytes, res, illama::core::PinnedArena::Resizable{}));
-        // If WDDM refuses cudaHostRegister at the full requested size, step down gracefully so startup never aborts.
-        for (int attempt = 0; !gp.arena.owner->valid() && attempt < 4 && gp.arena.used > 1; ++attempt) {
-            const int64_t keep = std::max<int64_t>(0, (gp.arena.used * 3) / 4);
-            for (int64_t idx = keep; idx < gp.arena.used; ++idx) {
-                const auto le = first[(size_t) idx];
+        constexpr uint64_t kAlign2M = 2ull << 20;
+        const uint64_t kSegBytes = std::max<uint64_t>(64ull << 20, ((uint64_t) im_->blob + kAlign2M - 1) / kAlign2M * kAlign2M);
+        // Pack initial slots into 64 MiB Large-Page segments (no expert straddles a segment boundary).
+        std::vector<uint32_t> plan_seg;
+        std::vector<uint64_t> plan_in;
+        plan_seg.reserve(first.size());
+        plan_in.reserve(first.size());
+        uint32_t cur_seg = 0;
+        uint64_t cur_off = 0;
+        for (size_t i = 0; i < first.size(); ++i) {
+            const uint64_t b = gp.arena.off[i + 1] - gp.arena.off[i];
+            if (cur_off > 0 && cur_off + b > kSegBytes) {
+                ++cur_seg;
+                cur_off = 0;
+            }
+            plan_seg.push_back(cur_seg);
+            plan_in.push_back(cur_off);
+            cur_off += b;
+        }
+        const uint64_t init_seg_bytes = first.empty() ? 0 : ((uint64_t) (cur_seg + 1) * kSegBytes);
+        const uint64_t res = std::max(init_seg_bytes, reserve_bytes);
+        gp.arena.owner.reset(new illama::core::PinnedArena(init_seg_bytes, res, kSegBytes, illama::core::PinnedArena::Segmented{}));
+        const size_t got_segs = gp.arena.owner->segments.size();
+        // If WDDM or RAM stopped segment registration partway, keep every expert that fits in the allocated segments.
+        size_t keep = 0;
+        while (keep < first.size() && plan_seg[keep] < got_segs) ++keep;
+        if (keep < first.size()) {
+            for (size_t idx = keep; idx < first.size(); ++idx) {
+                const auto le = first[idx];
                 gp.arena.slot_of[(size_t) (le.first * im_->g.n_experts + le.second)] = -1;
                 ++gp.arena.file_tier;
             }
-            first.resize((size_t) keep);
-            gp.arena.off.resize((size_t) keep + 1);
-            gp.arena.used = keep;
+            first.resize(keep);
+            plan_seg.resize(keep);
+            plan_in.resize(keep);
+            gp.arena.off.resize(keep + 1);
+            gp.arena.used = (int64_t) keep;
             gp.arena.bytes = gp.arena.off.back();
-            gp.arena.owner.reset(new illama::core::PinnedArena(gp.arena.bytes, std::max(gp.arena.bytes, res),
-                                                               illama::core::PinnedArena::Resizable{}));
         }
-        if (!gp.arena.owner->valid()) {
-            err = "resizable pinned arena allocation of " + std::to_string(gib) + " GiB failed (" + gp.arena.owner->note + ")";
-            gp.arena.close();
-            return false;
+        gp.arena.slot_seg = std::move(plan_seg);
+        gp.arena.slot_in_seg = std::move(plan_in);
+        gp.arena.slot_ptrs.resize(first.size());
+        for (size_t i = 0; i < first.size(); ++i) {
+            gp.arena.slot_ptrs[i] = (uint8_t*) gp.arena.owner->segments[gp.arena.slot_seg[i]].base + (size_t) gp.arena.slot_in_seg[i];
         }
         gp.arena.base = gp.arena.owner->base;
         gp.arena.pinned = true;
@@ -2256,7 +2297,7 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
                 if (i >= gp.arena.used) break;
                 if (im_->cfg.resident_load && i % 32 == 0 && !reserve_ok(runway)) { load_failed = true; break; }
                 const auto le = first[(size_t) i];
-                uint8_t* dst = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) i];
+                uint8_t* dst = gp.arena.slot_ptr(i);
                 if (im_->cfg.resident_load) {
                     if (im_->blobs->read_resident(le.first, le.second, dst, (uint8_t*) raw, (size_t) scratch_bytes)) ++direct_reads;
                     else ++buffered_reads;
@@ -2642,7 +2683,73 @@ bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bo
                    count[(size_t) layer]++ >= layer_slot_limit(*im_, layer, 1);
         });
     }
-    const auto wanted=residency::ram_prefix(candidates,gpu,std::min(budget,a.bytes));
+    const auto wanted=residency::ram_prefix(candidates,gpu,std::min(budget,a.is_segmented()?a.owner->capacity:a.bytes));
+    if(a.is_segmented()) {
+        std::unordered_set<int64_t> want_ids;
+        want_ids.reserve(wanted.size());
+        for(const auto& w:wanted) want_ids.insert(w.id);
+        struct Kept { int64_t id; int32_t old_slot; uint64_t bytes; uint8_t* old_ptr; };
+        std::vector<Kept> kept;
+        std::unordered_set<int64_t> kept_ids;
+        for(const auto& ex:existing) {
+            if(want_ids.contains(ex.id)) {
+                const int32_t os=a.slot_of[(size_t)ex.id];
+                kept.push_back({ex.id,os,ex.bytes,a.slot_ptr(os)});
+                kept_ids.insert(ex.id);
+            }
+        }
+        std::sort(kept.begin(),kept.end(),[](const Kept& x,const Kept& y){return x.old_slot<y.old_slot;});
+        bool unchanged=(kept.size()==existing.size() && kept.size()==wanted.size());
+        if(unchanged) return true;
+        const size_t scratch_bytes=im_->cfg.resident_load?im_->blobs->read_staged_scratch():0;
+        void* raw=nullptr;
+        if(scratch_bytes && moe_sys::posix_memalign(&raw,4096,scratch_bytes)!=0){err="ranked RAM reconciliation: read scratch allocation failed";return false;}
+        std::unique_ptr<void,void(*)(void*)> scratch(raw,moe_sys::aligned_free);
+        const auto t0=now_ms();uint64_t reused=0,loaded=0;
+        const uint64_t seg_sz=a.owner->segment_bytes;
+        const size_t nsegs=a.owner->segments.size();
+        uint32_t cur_seg=0; uint64_t cur_off=0;
+        std::vector<int64_t> new_ids; std::vector<uint8_t*> new_ptrs; std::vector<uint32_t> new_segs;
+        std::vector<uint64_t> new_in; std::vector<uint64_t> new_off(1,0);
+        try {
+            // Kept experts move strictly left-to-right across segments (new_seg, new_off) <= (old_seg, old_off).
+            for(const auto& k:kept) {
+                if(cur_off>0 && cur_off+k.bytes>seg_sz) { ++cur_seg; cur_off=0; }
+                if(cur_seg>=nsegs) break;
+                uint8_t* dst=(uint8_t*)a.owner->segments[cur_seg].base+(size_t)cur_off;
+                if(dst!=k.old_ptr) std::memmove(dst,k.old_ptr,(size_t)k.bytes);
+                reused+=k.bytes;
+                new_ids.push_back(k.id); new_ptrs.push_back(dst); new_segs.push_back(cur_seg);
+                new_in.push_back(cur_off); new_off.push_back(new_off.back()+k.bytes);
+                cur_off+=k.bytes;
+            }
+            for(const auto& w:wanted) {
+                if(kept_ids.contains(w.id)) continue;
+                if(cur_off>0 && cur_off+w.bytes>seg_sz) { ++cur_seg; cur_off=0; }
+                if(cur_seg>=nsegs) break;
+                uint8_t* dst=(uint8_t*)a.owner->segments[cur_seg].base+(size_t)cur_off;
+                if(im_->cfg.resident_load) im_->blobs->read_resident(w.id/nx,w.id%nx,dst,(uint8_t*)raw,scratch_bytes);
+                else im_->blobs->read(w.id/nx,w.id%nx,dst);
+                loaded+=w.bytes;
+                new_ids.push_back(w.id); new_ptrs.push_back(dst); new_segs.push_back(cur_seg);
+                new_in.push_back(cur_off); new_off.push_back(new_off.back()+w.bytes);
+                cur_off+=w.bytes;
+            }
+        } catch(const std::exception& e){a.close();err=std::string("ranked RAM reconciliation: ")+e.what();return false;}
+        std::fill(a.slot_of.begin(),a.slot_of.end(),-1);
+        for(size_t i=0;i<new_ids.size();++i) a.slot_of[(size_t)new_ids[i]]=(int32_t)i;
+        a.off=std::move(new_off);
+        a.slot_ptrs=std::move(new_ptrs);
+        a.slot_seg=std::move(new_segs);
+        a.slot_in_seg=std::move(new_in);
+        a.used=(int64_t)new_ids.size();
+        a.bytes=a.off.back();
+        a.from_ranked=true;
+        if(!retain_only) a.file_tier=std::max<int64_t>(0,(int64_t)candidates.size()-(int64_t)gpu.size()-a.used);
+        std::fprintf(stderr,"ranked RAM reconcile (segmented): %lld experts, reused %.3f GiB, read %.3f GiB, %.1f ms\n",
+            (long long)a.used,reused/1073741824.0,loaded/1073741824.0,now_ms()-t0);
+        return true;
+    }
     const auto plan=residency::compact_plan(wanted,existing);
     bool unchanged=plan.size()==existing.size();
     for(const auto& m:plan)unchanged=unchanged && m.source==m.target;
@@ -3004,14 +3111,14 @@ void arena_check_swap(MoeMoeImpl& im, int64_t layer, int32_t e, int32_t slot) {
     static int64_t n_chk = 0, n_bad = 0;
     std::vector<uint8_t> ref((size_t) im.blob);
     im.blobs->read(layer, e, ref.data());
-    bool ok = std::memcmp((const uint8_t*) gp.arena.base + gp.arena.off[(size_t) slot], ref.data(),
+    bool ok = std::memcmp(gp.arena.slot_ptr(slot), ref.data(),
                           (size_t) im.bl[(size_t) im.g.cls(layer, e)]) == 0;
     const int64_t total = (int64_t) gp.arena.slot_of.size();
     for (int64_t k = 0; k < total; ++k) {
         if (gp.arena.slot_of[(size_t) k] != slot + 1) continue;
         const int64_t nl = k / NX, ne = k % NX;
         im.blobs->read(nl, ne, ref.data());
-        const bool okn = std::memcmp((const uint8_t*) gp.arena.base + gp.arena.off[(size_t) slot + 1], ref.data(),
+        const bool okn = std::memcmp(gp.arena.slot_ptr(slot + 1), ref.data(),
                                      (size_t) im.bl[(size_t) im.g.cls(nl, ne)]) == 0;
         if (!okn) std::fprintf(stderr, "[arena-chk] L%lld e%d -> slot %d: NEIGHBOUR L%lld e%lld CORRUPT\n", (long long) layer, e, slot,
                                (long long) nl, (long long) ne);
@@ -3362,7 +3469,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
     auto demote = [&](int32_t victim_slot, int32_t into_arena, int64_t bytes, cudaStream_t st) {
         // reads the victim cache slot: it MUST be on the same stream as whoever overwrites that slot afterwards (the
         // lru pf copy, or the pcie group's stage copy under ILLAMA_DMA_OVERLAP), or the demoted blob is corrupted.
-        ck(cudaMemcpyAsync((uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) into_arena],
+        ck(cudaMemcpyAsync(gp.arena.slot_ptr(into_arena),
                            gp.cache->device_slot(victim_slot), (size_t) bytes, cudaMemcpyDeviceToHost, st), "lru demote");
     };
     auto lru_victim = [&](int32_t incoming) -> int32_t {
@@ -3571,8 +3678,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
                 const int32_t victim = arena_victim(im, layer, (uint64_t) BLX(ids6[cpu_keep[fi[q]]]), fvic.data(), (int) q);
                 if (victim < 0) continue;
                 fvic[q] = (int32_t) victim;
-                fdst[q] = (uint8_t*) gp.arena.base +
-                          (size_t) gp.arena.off[(size_t) gp.arena.slot_of[(size_t) (layer * NX + victim)]];
+                fdst[q] = gp.arena.slot_ptr(gp.arena.slot_of[(size_t) (layer * NX + victim)]);
             }
             tf = now_ms();
             const int parts = (int) std::max<size_t>(1, std::min<size_t>(8, 8 / fi.size()));
@@ -3671,7 +3777,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
                 const int32_t sl = gp.cache->slot_of(layer, v);
                 if (!gp.h_cpu_promo) ck(cudaMallocHost((void**) &gp.h_cpu_promo, (size_t) B), "h_cpu_promo");
                 const size_t bl = (size_t) BLX(e);
-                uint8_t* a_ptr = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dem];
+                uint8_t* a_ptr = gp.arena.slot_ptr(dem);
                 ck(cudaStreamSynchronize(gp.s), "cpu promo sync");
                 std::memcpy(gp.h_cpu_promo, a_ptr, bl);
                 demote(sl, dem, BLX(v), gp.s);
@@ -4206,7 +4312,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     for (int b = 0; b < nfg; ++b) {
         fg_vic[b] = adapt ? arena_victim(im, layer, (uint64_t) BLX(ue[fg_u[b]]), fg_vic, b) : -1;
         uint8_t* vslot = fg_vic[b] >= 0
-            ? (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])]]
+            ? gp.arena.slot_ptr(gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])])
             : nullptr;
         const uint8_t* stashed = gp.spec ? gp.spec->take(layer, ue[fg_u[b]], im.run_seq) : nullptr;
         if (stashed) {
@@ -4423,7 +4529,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
                         int32_t dem = -1;
                         if (demote) {   // stage holds e; victim -> e's arena slot (D2H after e's H2D read it), stage -> victim slot
                             dem = arena_slot(e);
-                            ck(cudaMemcpyAsync((uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dem], vs, (size_t) BLX(v),
+                            ck(cudaMemcpyAsync(gp.arena.slot_ptr(dem), vs, (size_t) BLX(v),
                                                cudaMemcpyDeviceToHost, cs), "lru demote");
                             ck(cudaMemcpyAsync(vs, (const void*) dptr[u], (size_t) BL, cudaMemcpyDeviceToDevice, cs), "lru stage copy");
                         } else {        // the DMA lands in the victim slot: the kernel reads it there, and it stays
@@ -4457,7 +4563,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             if (arena_slot(v) < 0) {   // demote the victim into the arena slot the prefetched expert came from
                 dem = arena_slot(e);
                 if (dem < 0) continue;
-                ck(cudaMemcpyAsync((uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dem], gp.cache->device_slot(sl),
+                ck(cudaMemcpyAsync(gp.arena.slot_ptr(dem), gp.cache->device_slot(sl),
                                    (size_t) BLX(v), cudaMemcpyDeviceToHost, gp.s), "lru demote");
             }
             ck(cudaMemcpyAsync(gp.cache->device_slot(sl), (const void*) dptr[u], (size_t) BLX(e), cudaMemcpyDeviceToDevice, gp.s),
@@ -5995,15 +6101,15 @@ int64_t IllamaMoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
 
 int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
 #if defined(ILLAMA_MOE_CUDA)
-    if (!im_->gpu || !im_->gpu->arena.base || !im_->gpu->arena.owner) { err = "no pinned arena to shrink"; return -1; }
+    if (!im_->gpu || !im_->gpu->arena.active() || !im_->gpu->arena.owner) { err = "no pinned arena to shrink"; return -1; }
     Arena& a = im_->gpu->arena;
     if (a.bytes == 0 || keep_bytes >= a.bytes) return 0;
     // slots [0, k) end at or before keep_bytes
     const int64_t k = std::max<int64_t>(0, (int64_t) (std::upper_bound(a.off.begin(), a.off.begin() + a.used + 1, keep_bytes) - a.off.begin()) - 1);
     if (k >= a.used && a.off.back() >= a.bytes) return 0;
     const illama::core::PinnedArena& o = *a.owner;
-    if (o.by_need || o.slice_bytes || o.locked_bytes || (o.mapping_base && o.mapping_base != o.base) || o.registered_bytes != o.capacity ||
-        o.backing != illama::core::PageBacking::NormalPages) {
+    if (!o.segmented && (o.by_need || o.slice_bytes || o.locked_bytes || (o.mapping_base && o.mapping_base != o.base) || o.registered_bytes != o.capacity ||
+        o.backing != illama::core::PageBacking::NormalPages)) {
         err = "the arena backing cannot give part of itself back (" + o.note + ")";
         return -1;
     }
@@ -6016,6 +6122,11 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
     auto drop = [&](int64_t from) {
         for (auto& s : a.slot_of) if (s >= from) { s = -1; ++a.file_tier; }
         a.off.resize((size_t) from + 1);
+        if (!a.slot_ptrs.empty()) {
+            a.slot_ptrs.resize((size_t) from);
+            a.slot_seg.resize((size_t) from);
+            a.slot_in_seg.resize((size_t) from);
+        }
         a.used = from;
         a.bytes = a.off.back();
     };
@@ -6024,6 +6135,16 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
     drop(k);
     im_->pf_n = 0;   // staged prefetches may name a dropped expert
     std::string why;
+    if (o.segmented) {
+        const uint64_t keep_seg_bytes = (a.used == 0) ? 0 : ((uint64_t) (a.slot_seg[(size_t) a.used - 1] + 1) * o.segment_bytes);
+        if (!a.owner->shrink(keep_seg_bytes, why)) {
+            err = why;
+            return -1;
+        }
+        a.base = a.owner->base;
+        a.backing = "pinned (" + a.owner->note + ")";
+        return (int64_t) (before - a.bytes);
+    }
     if (!a.owner->shrink(a.bytes, why)) {
         if (a.owner->registered_bytes == 0 && a.owner->capacity < before) {   // the head is no longer pinned: the GPU must not read it
             drop(0);
@@ -6045,17 +6166,17 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
 
 int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
 #if defined(ILLAMA_MOE_CUDA)
-    if (!im_->gpu || !im_->gpu->arena.base || !im_->gpu->arena.owner) {
+    if (!im_->gpu || !im_->gpu->arena.active() || !im_->gpu->arena.owner) {
         err = "no resizable pinned arena to grow";
         return -1;
     }
     Arena& a = im_->gpu->arena;
     illama::core::PinnedArena& o = *a.owner;
-    if (o.by_need || o.slice_bytes || o.locked_bytes || (o.mapping_base && o.mapping_base != o.base) ||
-        o.registered_bytes != o.capacity || o.backing != illama::core::PageBacking::NormalPages ||
-        o.reserved_capacity <= a.bytes) {
+    if (!o.segmented && (o.by_need || o.slice_bytes || o.locked_bytes || (o.mapping_base && o.mapping_base != o.base) ||
+        o.registered_bytes != o.capacity || o.backing != illama::core::PageBacking::NormalPages)) {
         return 0;
     }
+    if (o.reserved_capacity <= a.bytes) return 0;
     const uint64_t clamped_target = std::min(target_bytes, o.reserved_capacity);
     if (clamped_target <= a.bytes) return 0;
 
@@ -6094,7 +6215,7 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
     if (max_add_bytes == 0) return 0;
 
     std::vector<uint8_t> queued((size_t) total, 0);
-    struct AddItem { int32_t l; int32_t e; uint64_t bytes; };
+    struct AddItem { int32_t l; int32_t e; uint64_t bytes; uint32_t seg; uint64_t in_seg; };
     std::vector<AddItem> add;
     uint64_t add_bytes = 0;
     for (const auto& le : order) {
@@ -6113,7 +6234,7 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
             continue;
         }
         queued[idx] = 1;
-        add.push_back({(int32_t) l, (int32_t) e, b});
+        add.push_back({(int32_t) l, (int32_t) e, b, 0, 0});
         add_bytes += b;
         ++ram_count[(size_t) l];
     }
@@ -6131,34 +6252,70 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
 
     const uint64_t before = a.bytes;
     im_->pf_n = 0;
+    std::vector<uint8_t*> dst_ptrs;
+    size_t old_segs = o.segments.size();
 
-    // Expand pinned registration in place; if WDDM refuses the full increment, step down cleanly so we still claim
-    // whatever pinned headroom the driver allows without losing the existing arena.
-    std::string why;
-    bool grew = false;
-    for (int attempt = 0; attempt < 4 && !add.empty(); ++attempt) {
-        if (o.grow(before + add_bytes, why)) {
-            grew = true;
-            break;
+    if (o.segmented) {
+        const uint64_t seg_sz = o.segment_bytes;
+        uint32_t cur_seg = 0;
+        uint64_t cur_off = 0;
+        if (a.used > 0) {
+            cur_seg = a.slot_seg[(size_t) a.used - 1];
+            cur_off = a.slot_in_seg[(size_t) a.used - 1] + a.slot_size(a.used - 1);
         }
-        if (add.size() <= 1) break;
-        const size_t half = add.size() / 2;
-        add.resize(half);
-        add_bytes = 0;
-        for (const auto& it : add) add_bytes += it.bytes;
-    }
-    if (!grew) {
-        err = why;
-        return -1;
+        for (auto& it : add) {
+            if (cur_off > 0 && cur_off + it.bytes > seg_sz) {
+                ++cur_seg;
+                cur_off = 0;
+            }
+            it.seg = cur_seg;
+            it.in_seg = cur_off;
+            cur_off += it.bytes;
+        }
+        const uint64_t need_seg_bytes = (uint64_t) (cur_seg + 1) * seg_sz;
+        std::string why;
+        if (need_seg_bytes > o.capacity) {
+            // grow() adds 2 MiB Large-Page segments one by one and keeps partial progress if WDDM caps out.
+            (void) o.grow(need_seg_bytes, why);
+        }
+        const size_t got_segs = o.segments.size();
+        size_t fit_n = 0;
+        while (fit_n < add.size() && add[fit_n].seg < got_segs) ++fit_n;
+        if (fit_n == 0) {
+            err = why.empty() ? "grow_arena: no segmented space available" : why;
+            return -1;
+        }
+        add.resize(fit_n);
+        dst_ptrs.resize(fit_n);
+        for (size_t i = 0; i < fit_n; ++i) {
+            dst_ptrs[i] = (uint8_t*) o.segments[add[i].seg].base + (size_t) add[i].in_seg;
+        }
+    } else {
+        std::string why;
+        bool grew = false;
+        for (int attempt = 0; attempt < 4 && !add.empty(); ++attempt) {
+            if (o.grow(before + add_bytes, why)) {
+                grew = true;
+                break;
+            }
+            if (add.size() <= 1) break;
+            const size_t half = add.size() / 2;
+            add.resize(half);
+            add_bytes = 0;
+            for (const auto& it : add) add_bytes += it.bytes;
+        }
+        if (!grew) {
+            err = why;
+            return -1;
+        }
+        dst_ptrs.resize(add.size());
+        uint64_t cur = before;
+        for (size_t i = 0; i < add.size(); ++i) {
+            dst_ptrs[i] = (uint8_t*) a.base + (size_t) cur;
+            cur += add[i].bytes;
+        }
     }
 
-    // Compute destination offsets starting at `before` and read ONLY the newly added tail experts in parallel.
-    std::vector<uint64_t> dst_off(add.size());
-    uint64_t cur = before;
-    for (size_t i = 0; i < add.size(); ++i) {
-        dst_off[i] = cur;
-        cur += add[i].bytes;
-    }
     auto reserve_ok = [&](uint64_t allocation) {
         return residency::fits(moe_sys::mem_available_bytes(), allocation, reserve);
     };
@@ -6181,7 +6338,7 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
                     load_failed = true;
                     break;
                 }
-                uint8_t* dst = (uint8_t*) a.base + (size_t) dst_off[i];
+                uint8_t* dst = dst_ptrs[i];
                 try {
                     if (im_->cfg.resident_load) {
                         im_->blobs->read_resident(add[i].l, add[i].e, dst, (uint8_t*) raw, (size_t) scratch_bytes);
@@ -6199,7 +6356,9 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
 
     if (load_failed.load()) {
         std::string shrink_why;
-        (void) o.shrink(before, shrink_why);
+        if (o.segmented) (void) o.shrink((uint64_t) old_segs * o.segment_bytes, shrink_why);
+        else (void) o.shrink(before, shrink_why);
+        a.base = o.base;
         err = "grow_arena: read aborted (RAM reserve or I/O failure) - rolled back";
         return -1;
     }
@@ -6207,10 +6366,17 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
     for (size_t i = 0; i < add.size(); ++i) {
         const size_t idx = (size_t) ((int64_t) add[i].l * nx + add[i].e);
         a.slot_of[idx] = (int32_t) (a.used + (int64_t) i);
-        a.off.push_back(dst_off[i] + add[i].bytes);
+        a.off.push_back(a.off.back() + add[i].bytes);
+        if (o.segmented) {
+            a.slot_ptrs.push_back(dst_ptrs[i]);
+            a.slot_seg.push_back(add[i].seg);
+            a.slot_in_seg.push_back(add[i].in_seg);
+        }
     }
     a.used += (int64_t) add.size();
     a.bytes = a.off.back();
+    a.base = o.base;
+    if (o.segmented) a.backing = "pinned (" + o.note + ")";
 
     // Recount exact file-tier count so telemetry and grow guards stay accurate.
     int64_t ft = 0;
@@ -6524,7 +6690,7 @@ static void rebal_publish(MoeMoeImpl& im) {
             const size_t len = (size_t) im.bl[(size_t) im.g.cls(j.layer, j.e)];
             std::vector<uint8_t> ref((size_t) im.blob);
             im.blobs->read(j.layer, j.e, ref.data());
-            const bool good = std::memcmp((const uint8_t*) gp.arena.base + gp.arena.off[(size_t) j.slot], ref.data(), len) == 0;
+            const bool good = std::memcmp(gp.arena.slot_ptr(j.slot), ref.data(), len) == 0;
             ++n_chk; n_bad += !good;
             if (!good) std::fprintf(stderr, "[rebal-chk] L%d e%d slot %d BAD\n", j.layer, j.e, j.slot);
             if (n_chk % 500 == 0) std::fprintf(stderr, "[rebal-chk] %lld published swaps checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
@@ -6609,7 +6775,7 @@ static void rebal_cancel(MoeMoeImpl& im) {
                     const size_t len = (size_t) im.bl[(size_t) im.g.cls(j->layer, j->victim)];
                     std::vector<uint8_t> ref((size_t) im.blob);
                     im.blobs->read(j->layer, j->victim, ref.data());
-                    const bool good = std::memcmp((const uint8_t*) gp.arena.base + gp.arena.off[(size_t) j->slot], ref.data(), len) == 0;
+                    const bool good = std::memcmp(gp.arena.slot_ptr(j->slot), ref.data(), len) == 0;
                     ++n_chk; n_bad += !good;
                     if (!good) std::fprintf(stderr, "[rebal-chk] restore L%d e%d slot %d BAD\n", j->layer, j->victim, j->slot);
                     if (n_chk % 500 == 0) std::fprintf(stderr, "[rebal-chk] %lld restored victims checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
@@ -6658,7 +6824,7 @@ void IllamaMoeTier::rebalance_begin_prompt() {
                     j = r.todo.front();
                     r.todo.pop_front();
                 }
-                imp->blobs->read(j->layer, j->e, (uint8_t*) gp.arena.base + gp.arena.off[(size_t) j->slot]);
+                imp->blobs->read(j->layer, j->e, gp.arena.slot_ptr(j->slot));
                 j->done.store(1, std::memory_order_release);
             }
         });
@@ -7665,7 +7831,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
             if (a_sl >= 0) {
                 // RAM -> VRAM (exclusive swap: demote vic into e's RAM slot)
                 if (!allows({{e, 0}, {vic, 1}})) return false;
-                uint8_t* a_ptr = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) a_sl];
+                uint8_t* a_ptr = gp.arena.slot_ptr(a_sl);
                 if (!read_gpu(sl, (size_t) need) || !write_gpu(sl, a_ptr, (size_t) need)) return false;
                 std::memcpy(a_ptr, old_gpu.data(), (size_t) need);
                 gp.cache->replace(layer, vic, e);
@@ -7686,7 +7852,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                             {a_vic == vic ? -1 : a_vic, a_vic >= 0 && expert_tier(im, layer, a_vic) == 0 ? 0 : 2}})) return false;
                 if (!read_gpu(sl, (size_t) need) || !write_gpu(sl, tmp.data(), (size_t) need)) return false;
                 if (dst_a >= 0) {
-                    uint8_t* a_ptr = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dst_a];
+                    uint8_t* a_ptr = gp.arena.slot_ptr(dst_a);
                     std::memcpy(a_ptr, old_gpu.data(), (size_t) need);
                     if (a_vic >= 0) gp.arena.slot_of[(size_t) (layer * NX + a_vic)] = -1;
                     assign_arena_slot(vic, dst_a);
@@ -7708,7 +7874,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                     if (free >= 0) {
                         if (a_sl < 0) {
                             if (!read_gpu(v_sl, (size_t) need)) return false;
-                            auto* dst = (uint8_t*) gp.arena.base + gp.arena.off[(size_t) free];
+                            auto* dst = gp.arena.slot_ptr(free);
                             std::memcpy(dst, old_gpu.data(), (size_t) need);
                             assign_arena_slot(e, free);
                         }
@@ -7723,7 +7889,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 if (r_ex < 0) { err = "VRAM과 맞교환할 동일 크기의 RAM 전문가가 없습니다."; return false; }
                 if (!allows({{e, 1}, {r_ex, 0}})) return false;
                 const int32_t r_sl = arena_slot_of(r_ex);
-                uint8_t* r_ptr = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) r_sl];
+                uint8_t* r_ptr = gp.arena.slot_ptr(r_sl);
                 if (!read_gpu(v_sl, (size_t) need) || !write_gpu(v_sl, r_ptr, (size_t) need)) return false;
                 std::memcpy(r_ptr, old_gpu.data(), (size_t) need);
                 gp.cache->replace(layer, e, r_ex);
@@ -7741,7 +7907,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                     dst_a = arena_slot_of(a_vic);
                 }
                 if (!allows({{e, 1}, {a_vic, a_vic >= 0 && expert_tier(im, layer, a_vic) == 0 ? 0 : 2}})) return false;
-                uint8_t* a_ptr = (uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) dst_a];
+                uint8_t* a_ptr = gp.arena.slot_ptr(dst_a);
                 if (!read_file(e, need)) return false;
                 std::memcpy(a_ptr, tmp.data(), (size_t) need);
                 if (a_vic >= 0) gp.arena.slot_of[(size_t) (layer * NX + a_vic)] = -1;
@@ -7765,7 +7931,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 if (r_ex >= 0) {
                     if (!allows({{e, 2}, {r_ex, 0}})) return false;
                     const int32_t r_sl = arena_slot_of(r_ex);
-                    const uint8_t* r_ptr = (const uint8_t*) gp.arena.base + (size_t) gp.arena.off[(size_t) r_sl];
+                    const uint8_t* r_ptr = gp.arena.slot_ptr(r_sl);
                     if (!read_gpu(v_sl, (size_t) need) || !write_gpu(v_sl, r_ptr, (size_t) need)) return false;
                     gp.cache->replace(layer, e, r_ex);
                     gp.arena.slot_of[(size_t) (layer * NX + r_ex)] = -1;

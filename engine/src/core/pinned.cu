@@ -629,6 +629,22 @@ void PinnedArena::register_slices(std::atomic<int>& ready) {
 }
 
 PinnedArena::~PinnedArena() {
+    if (segmented) {
+        for (auto& seg : segments) {
+            if (seg.base) {
+                if (seg.registered) {
+                    cudaHostUnregister(seg.base);
+                    (void) cudaGetLastError();
+                }
+                release(seg.base, seg.bytes);
+            }
+        }
+        segments.clear();
+        base = nullptr;
+        capacity = 0;
+        registered_bytes = 0;
+        return;
+    }
     if (base && by_need) {
         for (const auto& r : locked_ranges) illama::platform::unlock_resident((uint8_t*) base + r.first, r.second);
         for (const auto& r : pin_ranges) cudaHostUnregister((uint8_t*) base + r.first);
@@ -651,6 +667,116 @@ PinnedArena::~PinnedArena() {
         mapping_base = nullptr;
         mapping_bytes = 0;
     }
+}
+
+namespace {
+bool alloc_pinned_segment(uint64_t seg_bytes, PinnedArena::Segment& seg, std::string& why) {
+    seg = {};
+    if (seg_bytes == 0) return false;
+#ifdef _WIN32
+    static std::once_flag lp_priv_once;
+    std::call_once(lp_priv_once, []() {
+        HANDLE tok = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
+            TOKEN_PRIVILEGES tp{};
+            tp.PrivilegeCount = 1;
+            if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
+                tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                (void) AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+            }
+            CloseHandle(tok);
+        }
+    });
+    const SIZE_T large = GetLargePageMinimum();
+    void* p = nullptr;
+    if (large > 0 && std::getenv("ILLAMA_NO_LARGEPAGES") == nullptr) {
+        const SIZE_T lbytes = (SIZE_T) (((SIZE_T) seg_bytes + large - 1) / large * large);
+        p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (p) {
+            seg.base = p;
+            seg.bytes = (uint64_t) lbytes;
+            seg.large_pages = true;
+        }
+    }
+    if (!p) {
+        p = VirtualAlloc(nullptr, (SIZE_T) seg_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) {
+            why = "VirtualAlloc(" + std::to_string(seg_bytes >> 20) + " MiB) failed (error " +
+                  std::to_string((unsigned long long) GetLastError()) + ")";
+            return false;
+        }
+        seg.base = p;
+        seg.bytes = seg_bytes;
+        seg.large_pages = false;
+    }
+#else
+    void* p = MAP_FAILED;
+    if (std::getenv("ILLAMA_NO_LARGEPAGES") == nullptr) {
+        p = mmap(nullptr, (size_t) seg_bytes, PROT_READ | PROT_WRITE,
+                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
+        if (p != MAP_FAILED) {
+            seg.base = p;
+            seg.bytes = seg_bytes;
+            seg.large_pages = true;
+        }
+    }
+    if (p == MAP_FAILED) {
+        p = mmap(nullptr, (size_t) seg_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) {
+            why = std::string("mmap failed: ") + std::strerror(errno);
+            return false;
+        }
+        seg.base = p;
+        seg.bytes = seg_bytes;
+        seg.large_pages = false;
+    }
+#endif
+    const cudaError_t e = cudaHostRegister(seg.base, (size_t) seg.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (e != cudaSuccess) {
+        why = std::string("cudaHostRegister(") + std::to_string(seg.bytes >> 20) + " MiB, " +
+              (seg.large_pages ? "large pages" : "4 KB pages") + ") failed (" + cudaGetErrorString(e) + ")";
+        (void) cudaGetLastError();
+        release(seg.base, seg.bytes);
+        seg = {};
+        return false;
+    }
+    seg.registered = true;
+    return true;
+}
+
+void update_segmented_note(PinnedArena& a) {
+    size_t lp = 0, np = 0;
+    for (const auto& s : a.segments) {
+        if (s.large_pages) ++lp;
+        else ++np;
+    }
+    a.backing = (lp > 0 && np == 0) ? PageBacking::LargePages : PageBacking::NormalPages;
+    a.note = "segmented pinned (" + std::to_string(a.segments.size()) + " x " +
+             std::to_string(a.segment_bytes >> 20) + " MiB = " + std::to_string(a.capacity >> 20) + " MiB; " +
+             std::to_string(lp) + " large-page, " + std::to_string(np) + " 4KB-page segments)";
+}
+}  // namespace
+
+PinnedArena::PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented) {
+    constexpr uint64_t kAlign2M = 2ull << 20;
+    if (seg_bytes < (64ull << 20)) seg_bytes = 256ull << 20;
+    seg_bytes = (seg_bytes + kAlign2M - 1) / kAlign2M * kAlign2M;
+    segmented = true;
+    segment_bytes = seg_bytes;
+    const uint64_t max_aligned = std::max(initial_bytes, max_bytes);
+    reserved_capacity = max_aligned ? ((max_aligned + seg_bytes - 1) / seg_bytes * seg_bytes) : seg_bytes;
+    const size_t init_segs = initial_bytes ? (size_t) ((initial_bytes + seg_bytes - 1) / seg_bytes) : 0;
+    std::string why;
+    for (size_t i = 0; i < init_segs; ++i) {
+        Segment s;
+        if (!alloc_pinned_segment(seg_bytes, s, why)) break;
+        segments.push_back(s);
+        capacity += s.bytes;
+        registered_bytes += s.bytes;
+    }
+    base = segments.empty() ? nullptr : segments[0].base;
+    update_segmented_note(*this);
+    if (!why.empty()) note += "; stopped early: " + why;
 }
 
 PinnedArena::PinnedArena(uint64_t initial_bytes, uint64_t reserve_bytes, Resizable) {
@@ -711,6 +837,26 @@ PinnedArena::PinnedArena(uint64_t initial_bytes, uint64_t reserve_bytes, Resizab
 }
 
 bool PinnedArena::shrink(uint64_t keep, std::string& why) {
+    if (segmented) {
+        const size_t keep_segs = keep ? (size_t) ((keep + segment_bytes - 1) / segment_bytes) : 0;
+        if (keep_segs >= segments.size()) return true;
+        while (segments.size() > keep_segs) {
+            Segment seg = segments.back();
+            segments.pop_back();
+            if (seg.base) {
+                if (seg.registered) {
+                    cudaHostUnregister(seg.base);
+                    (void) cudaGetLastError();
+                }
+                release(seg.base, seg.bytes);
+            }
+            capacity = capacity >= seg.bytes ? capacity - seg.bytes : 0;
+            registered_bytes = registered_bytes >= seg.bytes ? registered_bytes - seg.bytes : 0;
+        }
+        base = segments.empty() ? nullptr : segments[0].base;
+        update_segmented_note(*this);
+        return true;
+    }
     if (!base || by_need || slice_bytes || locked_bytes || (mapping_base && mapping_base != base) || registered_bytes != capacity ||
         backing != PageBacking::NormalPages) {
         why = "the arena is not one whole registration on normal pages (" + note + ")";
@@ -748,6 +894,28 @@ bool PinnedArena::shrink(uint64_t keep, std::string& why) {
 }
 
 bool PinnedArena::grow(uint64_t want, std::string& why) {
+    if (segmented) {
+        if (want <= capacity) return true;
+        const uint64_t capped = std::min(want, reserved_capacity);
+        const size_t want_segs = (size_t) ((capped + segment_bytes - 1) / segment_bytes);
+        if (want_segs <= segments.size()) return true;
+        const size_t before_segs = segments.size();
+        std::string last_err;
+        while (segments.size() < want_segs) {
+            Segment seg;
+            if (!alloc_pinned_segment(segment_bytes, seg, last_err)) break;
+            segments.push_back(seg);
+            capacity += seg.bytes;
+            registered_bytes += seg.bytes;
+        }
+        base = segments.empty() ? nullptr : segments[0].base;
+        update_segmented_note(*this);
+        if (segments.size() == before_segs) {
+            why = last_err.empty() ? "segmented grow refused" : last_err;
+            return false;
+        }
+        return true;
+    }
     if (!base || by_need || slice_bytes || locked_bytes || (mapping_base && mapping_base != base) || registered_bytes != capacity ||
         backing != PageBacking::NormalPages) {
         why = "the arena is not one whole registration on normal pages (" + note + ")";

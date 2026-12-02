@@ -76,6 +76,22 @@ struct PinnedArena {
     void register_slices(std::atomic<int>& ready);
     std::vector<uint64_t> bounds_;
     std::vector<uint64_t> slice_starts;
+    /// Dynamic RAM (segmented): independent 256 MiB segments that use 2 MiB Large Pages whenever
+    /// SeLockMemoryPrivilege / hugetlbfs is available (falling back to 4 KiB pages per segment if needed).
+    /// Each segment is registered with CUDA independently, so shrink() and grow() only touch tail segments
+    /// in milliseconds without ever unregistering or copying existing head segments.
+    struct Segment {
+        void* base = nullptr;
+        uint64_t bytes = 0;
+        bool large_pages = false;
+        bool registered = false;
+    };
+    struct Segmented {};
+    bool segmented = false;
+    uint64_t segment_bytes = 0;
+    std::vector<Segment> segments;
+    PinnedArena(uint64_t initial_bytes, uint64_t max_bytes, uint64_t seg_bytes, Segmented);
+
     /// Dynamic RAM: reserve `reserve_bytes` of virtual address space on normal 4 KiB pages (zero physical commit for
     /// the tail), commit and CUDA-pin only `initial_bytes` now, so shrink() and grow() can adjust physical RAM in place
     /// without relocating `base` or re-reading existing slots.
@@ -94,7 +110,7 @@ struct PinnedArena {
     PinnedArena(const PinnedArena&) = delete;
     PinnedArena& operator=(const PinnedArena&) = delete;
 
-    bool valid() const { return base != nullptr; }
+    bool valid() const { return base != nullptr || segmented; }
     uint8_t* data() const { return (uint8_t*) base; }
 };
 

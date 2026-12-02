@@ -11,7 +11,7 @@ Windows 기반 통합 로컬·다중 PC 분산 LLM 추론 엔진 및 관리 시�
 - **다중 PC 분산 추론**: 레이어 분할(Layer Split), 증분 KV 전송, 원격 PC 작업기 원격 기동/중지, Tailscale/LAN 연동
 - **3계층 MoE 전문가 배치 (VRAM → Pinned RAM → SSD)**
   - 동적 VRAM (`--vram-dynamic` / `--vram-phase`): 프리필 버퍼 확보를 위한 부분 축소 후 디코드 재확장
-  - 동적 RAM (`--ram-dynamic`): 가상주소 예약(`PinnedArena::Resizable`) 기반 **제자리(in-place) 축소(`shrink_arena`) 및 재확장(`grow_arena`)** — 로드 직후, 프리필 축소 → 디코드 전환, 유휴 시점에 여유 RAM으로 SSD 상주 전문가를 자동 승격
+  - 동적 RAM (`--ram-dynamic`): 64 MiB 세그먼트 단위 **2 MiB Large Pages** (`PinnedArena::Segmented`, `SeLockMemoryPrivilege` 자동 활성화 및 세그먼트별 4 KiB 폴백) 기반 **O(Δ) 부분 축소(`shrink_arena`) 및 재확장(`grow_arena`)** — 기존 헤드 세그먼트를 재등록 없이 유지하면서 로드 직후, 프리필 축소 → 디코드 전환, 유휴 시점에 여유 RAM으로 SSD 상주 전문가를 자동 승격
   - 웹 UI에서 레이어별 전문가 티어 수동 이동 및 LRU 승격 정책(`lru_win`, `lru_min_miss`, `lru_cpu_first`) 실시간 조정
 - **프리필·샘플링 최적화**: `ubatch (-ub)`, `prefill-async`, DRY/반복 페널티·샘플러 전체 옵션 지원
 - **Engram 캐시 · 프리픽스 스냅샷 · 추측 실행(DSpark/Draft) · 내장 비전(`illama vision`)**
