@@ -69,11 +69,12 @@ FLOATS = {'arena-gib': (0, 1e6), 'ram-margin-gib': (0, 1e6), 'slots-gib': (-1, 1
 ABOVE_ZERO = ('vram-margin-gib', 'ram-margin-gib')
 ENUMS = {'speculation': ('off', 'lookup', 'dspark', 'hybrid'), 'engram-cache': ('legacy', 'adaptive'),
          'engram-io': ('pread', 'ring'), 'kv-cache':('fp16','int8','q4_0'),
+         'prefill-mode': ('async-chunk', 'sync-chunk', 'layer-rotate'),
          'ds41-lossless-patches':('off','on'), 'ds41-prefix-commit':('off','on'), 'chunk-prefetch':('off','on')}
 PATHS = ('engine', 'model', 'tokenizer', 'ranked', 'prefix-dir', 'draft-sidecar', 'draft-count', 'draft-keep')
 # stage-runner: run DeepSeek through the common stage runner (`illama stage --kind ds41`), like every other model's
 # layer stages - the same commands, events and computation as --role front/back (P1); on unless set to false
-BOOLS = ('batch-auto', 'enc-skip', 'async-copy', 'cpu', 'vram-dynamic', 'ram-dynamic', 'vram-phase', 'stage-runner','vision')
+BOOLS = ('batch-auto', 'prefill-async', 'enc-skip', 'async-copy', 'cpu', 'vram-dynamic', 'ram-dynamic', 'vram-phase', 'stage-runner','vision')
 # Per-PC memory placement a central PC may read and change on a registered worker (never paths or shared values).
 TUNABLE = ('arena-gib', 'ram-margin-gib', 'ram-dynamic', 'slots-gib', 'vram-margin-gib', 'vram-dynamic', 'vram-phase', 'engram-cache-mib', 'threads',
            'pcie-frac', 'tier-batch-pcie')
@@ -345,7 +346,7 @@ def validate_profile(cfg):
 
 
 def shared(cfg):
-    return {k: cfg[k] for k in SHARED} | ({'kv-cache':cfg['kv-cache']} if cfg.get('kv-cache','int8')!='int8' else {}) | ({'vision':True} if cfg.get('vision') else {}) | {k:cfg[k] for k in ('ds41-lossless-patches','ds41-prefix-commit') if k in cfg}
+    return {k: cfg[k] for k in SHARED} | ({'kv-cache':cfg['kv-cache']} if cfg.get('kv-cache','int8')!='int8' else {}) | ({'vision':True} if cfg.get('vision') else {}) | ({'prefill-mode':cfg['prefill-mode']} if cfg.get('prefill-mode') in ('sync-chunk','layer-rotate') else {}) | {k:cfg[k] for k in ('ds41-lossless-patches','ds41-prefix-commit') if k in cfg}
 
 
 def speculation_of(settings):
@@ -358,7 +359,7 @@ def adopt_shared(cfg, body):
     """a worker's profile with the central PC's values for what both stages must share (the model's run settings
     live on the PC that serves it): checked as a whole profile"""
     values = body.get('shared')
-    if not isinstance(values, dict) or not set(SHARED)<=set(values) or isinstance(values,dict) and bool(set(values)-set(SHARED)-{'kv-cache','vision','batch-auto','ds41-lossless-patches','ds41-prefix-commit'}):
+    if not isinstance(values, dict) or not set(SHARED)<=set(values) or isinstance(values,dict) and bool(set(values)-set(SHARED)-{'kv-cache','vision','batch-auto','prefill-mode','prefill-async','ds41-lossless-patches','ds41-prefix-commit'}):
         raise Problem('중앙 PC의 실행 설정이 필요합니다. 두 PC를 같은 버전으로 업데이트하십시오.', 409)
     out = dict(cfg, **values)
     for key in ('ds41-lossless-patches','ds41-prefix-commit'):

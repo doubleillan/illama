@@ -42,7 +42,7 @@ _SPECS = {
         supports_distributed_rank=True,
         controls=dict(
             context=True, kv_cache=True, kv_cache_v=False, draft=True,
-            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, threads=True, ram_margin=True,
+            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, prefill_mode=True, threads=True, ram_margin=True,
         ),
     ),
     'native': EngineSpec(
@@ -60,7 +60,7 @@ _SPECS = {
         supports_distributed_rank=False,
         controls=dict(
             context=True, kv_cache=True, kv_cache_v=False, draft=False,
-            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, threads=True, ram_margin=False,
+            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, prefill_mode=True, threads=True, ram_margin=False,
         ),
     ),
     'llama': EngineSpec(
@@ -78,7 +78,7 @@ _SPECS = {
         supports_distributed_rank=True,
         controls=dict(
             context=True, kv_cache=True, kv_cache_v=True, draft=True,
-            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, threads=True, ram_margin=True,
+            draft_max=True, batch=True, ubatch=True, batch_auto=True, prefill_async=True, prefill_mode=True, threads=True, ram_margin=True,
         ),
     ),
 }
