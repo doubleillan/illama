@@ -6150,6 +6150,28 @@ double IllamaMoeTier::cache_gib() const {
 #endif
 }
 
+uint64_t IllamaMoeTier::cache_mapped_bytes() const {
+#if defined(ILLAMA_MOE_CUDA)
+    return im_->gpu && im_->gpu->cache ? (uint64_t) im_->gpu->cache->mapped_bytes() : 0;
+#else
+    return 0;
+#endif
+}
+
+uint64_t IllamaMoeTier::gpu_workspace_bytes() const {
+#if defined(ILLAMA_MOE_CUDA)
+    if (!im_->gpu) return 0;
+    const auto& gp = *im_->gpu;
+    uint64_t n = 0;
+    if (gp.d_stage) n += (uint64_t) gp.n_stage * (uint64_t) im_->blob;
+    if (gp.d_pf) n += (uint64_t) MoeMoeConfig::kMaxPf * (uint64_t) im_->blob;
+    if (gp.d_scratch) n += (uint64_t) illama::kernels::native_expert_scratch_bytes(kMaxEnt, im_->g.n_ff);
+    return n;
+#else
+    return 0;
+#endif
+}
+
 bool IllamaMoeTier::resize_cache(double gib,std::string& err) {
 #if defined(ILLAMA_MOE_CUDA)
     if(!cache_resizable()){err="cache does not support partial resize";return false;}

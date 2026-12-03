@@ -409,6 +409,7 @@ struct Stage {
         placement_at=now;
         try {
             auto rows=dense->placement_rows();const auto & geom=tier->geom();
+            int64_t filled_gpu_experts = 0;
             for(int64_t l=lo;l<hi;++l) {
                 if(!geom.routed(l))continue;
                 illama::placement::Row row;row.part="experts";row.layer=(int)l;
@@ -422,11 +423,36 @@ struct Stage {
                     if(ram){row.ram+=bytes;row.ram_experts.push_back((int)e);}
                     if(!gpu&&!ram){row.file+=bytes;row.file_experts.push_back((int)e);}
                 }
+                filled_gpu_experts += row.gpu;
                 row.recent_freq=tier->recent_frequency(l);
                 rows.push_back(row);
             }
-            if(draft){illama::placement::Row row;row.kind="mtp";row.part="DSpark weights";
-                row.gpu=(int64_t)draft->weight_bytes();row.ram=0;row.file=0;rows.push_back(row);}
+            if (!options.cpu) {
+                const int64_t mapped_gpu = (int64_t) tier->cache_mapped_bytes();
+                if (mapped_gpu > filled_gpu_experts) {
+                    illama::placement::Row row; row.kind = "layers"; row.part = "expert_cache_free"; row.layer = -1;
+                    row.device = "GPU " + std::to_string(options.device);
+                    row.gpu = mapped_gpu - filled_gpu_experts; row.ram = 0; row.file = 0;
+                    rows.push_back(row);
+                }
+                const int64_t tier_ws = (int64_t) tier->gpu_workspace_bytes();
+                if (tier_ws > 0) {
+                    illama::placement::Row row; row.kind = "state"; row.part = "MoE staging/workspace"; row.layer = -1;
+                    row.device = "GPU " + std::to_string(options.device);
+                    row.gpu = tier_ws; row.ram = 0; row.file = 0;
+                    rows.push_back(row);
+                }
+            }
+            if(draft){
+                illama::placement::Row row;row.kind="mtp";row.part="DSpark weights";
+                row.gpu=(int64_t)draft->weight_bytes();row.ram=0;row.file=0;rows.push_back(row);
+                const int64_t dstate = (int64_t) draft->state_bytes();
+                if (dstate > 0) {
+                    illama::placement::Row srow; srow.kind = "state"; srow.part = "DSpark state/graph"; srow.layer = -1;
+                    srow.device = options.cpu ? "RAM" : "GPU " + std::to_string(options.device);
+                    srow.gpu = dstate; srow.ram = 0; srow.file = 0; rows.push_back(srow);
+                }
+            }
             illama::placement::emit(rows,"deepseek-stage");
         }catch(...){}
     }
@@ -449,6 +475,7 @@ struct Stage {
             cache_gib=tier->cache_gib();
             std::fprintf(stderr,"cluster: partial VRAM (%s): expert cache %.2f GiB, %lld experts, %.3f s\n",why,cache_gib,
                          (long long)tier->resident(),std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count());
+            report_placement(true);
             return;
         }
         tier->release_cache();
@@ -470,6 +497,7 @@ struct Stage {
         cache_gib = tier->cache_gib();
         std::fprintf(stderr, "cluster: dynamic VRAM (%s): expert cache %.2f GiB, %lld experts, %.1f s\n", why, cache_gib,
                      (long long) tier->resident(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        report_placement(true);
     }
     // Allocation-failure feedback from MoE. These run before expert pointers are
     // collected, with chunk prefetch/prestage disabled in this controller.
@@ -718,6 +746,7 @@ struct Stage {
     }
     void reset() {
         tier->release_chunk(); chunk_live = false;
+        dense->release_pass();
         dense->reset_conversation(); history.clear(); undo.clear();trial=false;next_token=-1;draft_ids.clear();if(draft)draft->reset();
     }
     std::string signature() const {
@@ -747,13 +776,18 @@ struct Stage {
         struct Busy { Stage & s; int n; std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
             ~Busy() { s.busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); s.busy_tokens += n; } } busy{*this, n};
         hidden.assign(draft ? (size_t)n*3*dense->geom().n_embd : 0,0);
-        // Decode can change VRAM/arena residency. Discard prompt prestage and
-        // transcode copies before entering it, as the upstream generator does.
-        if (n == 1 && chunk_live) { tier->release_chunk(); chunk_live = false; }
+        // Decode can change VRAM/arena residency. Discard prompt prestage,
+        // transcode copies, and the prefill graph buffer before entering decode.
+        if (n == 1 && chunk_live) {
+            tier->release_chunk();
+            dense->release_pass();
+            chunk_live = false;
+        }
         // Layer-rotation -> decode: release temporary rotation group and restore ranked hot experts into VRAM.
         if (n == 1 && rotate_active && !options.cpu) {
             rotate_active = false;
             const auto t_res = std::chrono::steady_clock::now();
+            dense->release_pass();
             tier->release_cache();
             double restore_gib = std::max(0.0, free_gib() - options.margin - 0.5);
             if (options.slots > 0) restore_gib = std::min(restore_gib, options.slots);

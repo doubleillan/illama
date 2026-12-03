@@ -110,6 +110,14 @@ MoeDSpark::~MoeDSpark() = default;
 int64_t MoeDSpark::main_dim() const { return 3 * p_->D; }
 double MoeDSpark::last_ms() const { return p_->ms; }
 size_t MoeDSpark::weight_bytes() const { return p_->wbytes; }
+size_t MoeDSpark::state_bytes() const {
+    size_t n = 0;
+    if (p_->sbuf && !ggml_backend_buffer_is_host(p_->sbuf)) n += ggml_backend_buffer_get_size(p_->sbuf);
+    if (p_->ga && (!p_->be || ggml_backend_dev_type(ggml_backend_get_device(p_->be)) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        n += ggml_gallocr_get_buffer_size(p_->ga, 0);
+    }
+    return n;
+}
 const std::string & MoeDSpark::last_error() const { return p_->err; }
 
 bool MoeDSpark::Impl::index_sidecar(std::string & e) {

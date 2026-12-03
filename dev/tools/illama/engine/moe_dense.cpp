@@ -2815,12 +2815,29 @@ std::vector<illama::placement::Row> MoeDense::placement_rows() const {
     };
     for(const auto & item:im.w.t) { int layer=-1;std::sscanf(item.first.c_str(),"blk.%d.",&layer);
         append(layer<0?"common":"layers","non_expert",layer,item.second); }
-    for(int64_t l=im.layer_lo;l<im.layer_hi;++l) {
+    for(int64_t l=0;l<(int64_t)im.ly.size();++l) {
         const auto & L=im.ly[(size_t)l];
         for(const auto * t:{L.raw_all?L.raw_all:L.raw,L.comp_all?L.comp_all:L.comp,L.idxk_all?L.idxk_all:L.idxk})
             append("kv","K/V+indexer",(int)l,t);
         for(const auto * t:{L.st_kv_all?L.st_kv_all:L.st_kv,L.st_sc_all?L.st_sc_all:L.st_sc,L.raw_snap,L.st_kv_snap,L.st_sc_snap})
             append("state","state/snapshot",(int)l,t);
+    }
+    auto dev_buf = [](ggml_backend_buffer_t b) -> size_t {
+        return b && !ggml_backend_buffer_is_host(b) ? ggml_backend_buffer_get_size(b) : (size_t) 0;
+    };
+    const size_t gd = im.allo_dec.a ? ggml_gallocr_get_buffer_size(im.allo_dec.a, 0) : 0;
+    const size_t gp = im.allo_pass.a ? ggml_gallocr_get_buffer_size(im.allo_pass.a, 0) : 0;
+    const size_t ws_gpu = dev_buf(im.nbuf) + dev_buf(im.ibuf) + (im.cpu ? 0 : (gd + gp));
+    if (ws_gpu > 0) {
+        illama::placement::Row row;
+        row.kind = "state";
+        row.part = "graph/workspace";
+        row.layer = -1;
+        row.device = im.nbuf ? ggml_backend_buffer_name(im.nbuf) : (im.cpu ? "CPU" : "CUDA");
+        row.gpu = (int64_t) ws_gpu;
+        row.ram = 0;
+        row.file = 0;
+        result.push_back(row);
     }
     if(im.engram.enabled()) {
         illama::placement::Row row;row.kind="engram";row.part="row cache";row.gpu=0;

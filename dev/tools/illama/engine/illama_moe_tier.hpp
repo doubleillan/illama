@@ -564,6 +564,8 @@ public:
     void release_cache();
     bool cache_resizable() const;
     double cache_gib() const;
+    uint64_t cache_mapped_bytes() const;
+    uint64_t gpu_workspace_bytes() const;
     // Preserve live slots and refill only newly mapped slots. Between passes only.
     bool resize_cache(double gib, std::string& err);
     /// Layer-rotation prefill: total aligned VRAM bytes required to hold every routed expert of `layer`.

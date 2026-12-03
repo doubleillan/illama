@@ -54,6 +54,7 @@ public:
     void reset();
     double last_ms() const;             ///< wall time of the last step's graph
     size_t weight_bytes() const;        ///< device bytes of the stack's weights
+    size_t state_bytes() const;         ///< device bytes of DSpark state + graph workspace
     const std::string & last_error() const;
 private:
     std::unique_ptr<Impl> p_;
