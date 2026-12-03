@@ -29,6 +29,7 @@ ROOT = _HERE.parent if _HERE.name.lower() == "scripts" else Path.cwd().resolve()
 BIN_DIR = ROOT / "bin"
 SOURCE_CFG = ROOT / "update_binary_source.txt"
 DEFAULT_REPO_URL = "https://github.com/doubleillan/illama.git"
+DEFAULT_RELEASE_ZIP_URL = "https://github.com/doubleillan/illama/releases/latest/download/illama-bin-win-x64.zip"
 
 # Protected local/runtime directories that --reset-clean MUST NEVER delete.
 PROTECTED_CLEAN_EXCLUDES = [
@@ -251,9 +252,10 @@ def step_update_binaries(bin_source: str | None) -> None:
             if s and not s.startswith("#"):
                 src_spec = s
                 break
+    used_default = False
     if not src_spec:
-        print("  [SKIP] No binary source configured (create update_binary_source.txt or pass --bin-source).")
-        return
+        src_spec = DEFAULT_RELEASE_ZIP_URL
+        used_default = True
 
     if src_spec.startswith("gh:"):
         repo = src_spec[3:].strip()
@@ -272,7 +274,13 @@ def step_update_binaries(bin_source: str | None) -> None:
         with tempfile.TemporaryDirectory(prefix="illama-dl-") as td:
             zpath = Path(td) / "illama-bin-win-x64.zip"
             print(f"  Downloading {src_spec} ...")
-            urllib.request.urlretrieve(src_spec, zpath)
+            try:
+                urllib.request.urlretrieve(src_spec, zpath)
+            except Exception as exc:
+                if used_default and "404" in str(exc):
+                    print("  [SKIP] GitHub Release(latest)에 아직 바이너리 ZIP이 없습니다 (소스만 업데이트됨).")
+                    return
+                raise
             verify_and_install_zip(zpath)
         return
 
