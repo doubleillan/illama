@@ -13,8 +13,10 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <fstream>
@@ -115,11 +117,17 @@ Bytes error_frame(const std::exception & e, bool recoverable) { Bytes b; net::pu
 constexpr char residency_control_probe[] = "@illama-residency-control/1";
 // Older stages reject this reserved target as an unsupported tier without dropping the link.
 constexpr int set_layer_slot_limits_target = 3;
+constexpr int set_margins_target = 4;
 void change_expert_residency(StageModel& model, int layer, int target, const std::vector<int32_t>& args) {
     std::string err;
     if (target == set_layer_slot_limits_target) {
         if (args.size() != 3) throw RequestError("VRAM·RAM·SSD 슬롯 상한 세 개가 필요합니다.");
         if (!model.set_layer_slot_limits(layer, {args[0], args[1], args[2]}, err)) throw RequestError(err);
+    } else if (target == set_margins_target) {
+        if (args.size() != 2) throw RequestError("RAM·VRAM 여유 용량(MiB) 두 값이 필요합니다.");
+        const double ram_gib = args[0] > 0 ? (double) args[0] / 1024.0 : -1.0;
+        const double vram_gib = args[1] > 0 ? (double) args[1] / 1024.0 : -1.0;
+        if (!model.set_margins(ram_gib, vram_gib, err)) throw RequestError(err);
     } else if (!model.move_experts(layer, args, target, err)) {
         throw RequestError(err.empty() ? "전문가 이동 실패" : err);
     }
@@ -1123,10 +1131,12 @@ public:
                   << ",\"exploration_due\":" << (probe?"true":"false") << ",\"lookup_cooldown\":" << lookup_arm.cooldown << ",\"dspark_cooldown\":" << dspark_arm.cooldown << "}" << std::endl;
         return proposed.empty()?0:verify(proposed,proposal_ms,method);
     }
+    std::function<void()> live_drain;
     void generate(int n) {
         require(predicted >= 0, "prefill a prompt before generate"); require(n >= 1 && n <= limit() - position, "generation exceeds context");
         const int eos = s_.info().eos;
         for (int generated = 0; generated < n;) {
+            if (live_drain) live_drain();
             const int token = predicted;
             if(o().speculation=="hybrid" && token!=eos && n-generated>1) {
                 const int kept=hybrid(std::min({o().draft_max,n-generated-1,limit()-position-1}));
@@ -1374,11 +1384,112 @@ bool commands(Stage & stage) {
 }
 bool command_loop(Stage & stage, Coordinator & c) {
     bool failed = false;
-    std::cout << "{\"event\":\"ready\",\"layer_slot_limits\":true,\"ram_cache\":"<<(stage.info().kind=="moe"?"true":"false")<<",\"vram_cache\":"<<(stage.info().kind=="moe"?"true":"false")<<",\"context\":" << c.limit() << ",\"capacity\":" << stage.options().capacity << ",\"kind\":"
+    std::cout << "{\"event\":\"ready\",\"layer_slot_limits\":true,\"live_control\":true,\"ram_cache\":"<<(stage.info().kind=="moe"?"true":"false")<<",\"vram_cache\":"<<(stage.info().kind=="moe"?"true":"false")<<",\"context\":" << c.limit() << ",\"capacity\":" << stage.options().capacity << ",\"kind\":"
               << json_string(stage.info().kind) << ",\"n_layer\":" << stage.info().n_layer << ",\"layers\":[" << stage.options().lo << ","
               << stage.options().hi << "]}" << std::endl;
-    std::string line;
-    while (std::getline(std::cin, line)) {
+    // Background stdin reader splits live control ops (move-experts, set-margins, set-layer-slot-limits,
+    // set-lru-policy) into a separate queue so generate() can execute them cleanly at token boundaries!
+    struct StdinQueues {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::string> live;
+        std::deque<std::string> cmds;
+        bool eof = false;
+    };
+    auto q = std::make_shared<StdinQueues>();
+    auto is_live_op = [](const std::string& line) {
+        size_t i = 0; while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
+        size_t j = i; while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r') ++j;
+        const std::string op = line.substr(i, j - i);
+        return op == "move-experts" || op == "set-layer-slot-limits" || op == "set-lru-policy" || op == "set-margins";
+    };
+    std::thread([q, is_live_op]() {
+        std::string ln;
+        while (std::getline(std::cin, ln)) {
+            std::lock_guard<std::mutex> lk(q->mu);
+            if (is_live_op(ln)) q->live.push_back(std::move(ln));
+            else q->cmds.push_back(std::move(ln));
+            q->cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(q->mu);
+        q->eof = true;
+        q->cv.notify_all();
+    }).detach();
+
+    auto run_live_line = [&](const std::string& line) {
+        require(line.size() <= 16 * 1024 * 1024, "command too large");
+        std::istringstream in(line); std::string op; in >> op;
+        if (op.empty()) return;
+        const auto start = std::chrono::steady_clock::now();
+        try {
+            if (op == "set-lru-policy") {
+                int win = 4, min_miss = 2, cpu_first_i = 1;
+                if (!(in >> win >> min_miss) || win < 1 || win > 4096 || min_miss < 1 || min_miss > 16)
+                    throw RequestError("invalid set-lru-policy");
+                if (in >> cpu_first_i) cpu_first_i = cpu_first_i ? 1 : 0;
+                c.set_lru_policy(win, min_miss, cpu_first_i != 0);
+            } else if (op == "set-layer-slot-limits") {
+                int layer = -1, gpu = -1, ram = -1, file = -1;
+                std::string extra;
+                if (!(in >> layer >> gpu >> ram >> file) || (in >> extra))
+                    throw RequestError("set-layer-slot-limits needs a layer and three limits");
+                c.move_experts(layer, set_layer_slot_limits_target, {gpu, ram, file});
+            } else if (op == "set-margins") {
+                int layer = -1, ram_mib = -1, vram_mib = -1;
+                std::string extra;
+                if (!(in >> layer >> ram_mib >> vram_mib) || (in >> extra))
+                    throw RequestError("set-margins needs layer, ram_mib, and vram_mib");
+                c.move_experts(layer, set_margins_target, {ram_mib, vram_mib});
+            } else if (op == "move-experts") {
+                int layer = -1; std::string target_str;
+                if (!(in >> layer >> target_str)) throw RequestError("move-experts needs layer and target");
+                int target = target_str == "gpu" ? 0 : target_str == "ram" ? 1 : target_str == "file" || target_str == "ssd" ? 2 : -1;
+                if (target < 0) throw RequestError("invalid move-experts target");
+                std::vector<int32_t> ids; int32_t eid = 0;
+                while (in >> eid) ids.push_back(eid);
+                if (ids.empty()) throw RequestError("move-experts needs at least one expert id");
+                c.move_experts(layer, target, ids);
+            }
+        } catch (const RequestError & e) {
+            std::fprintf(stderr, "stage: %s rejected: %s\n", op.c_str(), e.what());
+            std::cout << "{\"event\":\"error\",\"recoverable\":true,\"error\":" << json_string(e.what())
+                      << ",\"command\":" << json_string(op) << "}" << std::endl;
+            return;
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        std::cout << "{\"event\":\"done\",\"position\":" << c.position << ",\"context\":" << c.limit()
+                  << ",\"ms\":" << ms << ",\"command\":" << json_string(op) << "}" << std::endl;
+    };
+
+    auto drain_live = [&]() {
+        for (;;) {
+            std::string ln;
+            {
+                std::lock_guard<std::mutex> lk(q->mu);
+                if (q->live.empty()) break;
+                ln = std::move(q->live.front());
+                q->live.pop_front();
+            }
+            run_live_line(ln);
+        }
+    };
+    c.live_drain = drain_live;
+
+    for (;;) {
+        std::string line;
+        bool is_live = false;
+        {
+            std::unique_lock<std::mutex> lk(q->mu);
+            q->cv.wait(lk, [&] { return !q->live.empty() || !q->cmds.empty() || q->eof; });
+            if (!q->live.empty()) {
+                line = std::move(q->live.front()); q->live.pop_front(); is_live = true;
+            } else if (!q->cmds.empty()) {
+                line = std::move(q->cmds.front()); q->cmds.pop_front();
+            } else {
+                break;
+            }
+        }
+        if (is_live) { run_live_line(line); continue; }
         require(line.size() <= 16 * 1024 * 1024, "command too large");
         std::istringstream in(line); std::string op; in >> op;
         if (op.empty()) continue;
@@ -1413,45 +1524,7 @@ bool command_loop(Stage & stage, Coordinator & c) {
             for (auto & t : ids) require((bool) (in >> t) && t >= 0 && t < stage.info().vocab, "invalid proposal");
             std::string extra; require(!(in >> extra), "extra verify data"); c.verify(ids);
         } else if (op == "release-image") { c.images.clear();stage.model().image_input(Step{}); }
-        else if (op == "set-lru-policy") {
-            try {
-                int win = 4, min_miss = 2, cpu_first_i = 1;
-                require((bool)(in >> win >> min_miss) && win >= 1 && win <= 4096 && min_miss >= 1 && min_miss <= 16, "invalid set-lru-policy");
-                if (in >> cpu_first_i) cpu_first_i = cpu_first_i ? 1 : 0;
-                c.set_lru_policy(win, min_miss, cpu_first_i != 0);
-            } catch (const RequestError & e) {
-                std::fprintf(stderr, "stage: set-lru-policy rejected: %s\n", e.what());
-                std::cout << "{\"event\":\"error\",\"recoverable\":true,\"error\":" << json_string(e.what()) << ",\"command\":\"set-lru-policy\"}" << std::endl;
-                continue;
-            }
-        } else if (op == "set-layer-slot-limits") {
-            try {
-                int layer = -1, gpu = -1, ram = -1, file = -1;
-                std::string extra;
-                if (!(in >> layer >> gpu >> ram >> file) || (in >> extra)) {
-                    throw RequestError("set-layer-slot-limits needs a layer and three limits");
-                }
-                c.move_experts(layer, set_layer_slot_limits_target, {gpu, ram, file});
-            } catch (const RequestError & e) {
-                std::cout << "{\"event\":\"error\",\"recoverable\":true,\"error\":" << json_string(e.what()) << ",\"command\":\"set-layer-slot-limits\"}" << std::endl;
-                continue;
-            }
-        } else if (op == "move-experts") {
-            try {
-                int layer = -1; std::string target_str;
-                require((bool)(in >> layer >> target_str), "move-experts needs layer and target");
-                int target = target_str == "gpu" ? 0 : target_str == "ram" ? 1 : target_str == "file" || target_str == "ssd" ? 2 : -1;
-                require(target >= 0, "invalid move-experts target");
-                std::vector<int32_t> ids; int32_t eid = 0;
-                while (in >> eid) ids.push_back(eid);
-                require(!ids.empty(), "move-experts needs at least one expert id");
-                c.move_experts(layer, target, ids);
-            } catch (const RequestError & e) {
-                std::fprintf(stderr, "stage: move-experts rejected: %s\n", e.what());
-                std::cout << "{\"event\":\"error\",\"recoverable\":true,\"error\":" << json_string(e.what()) << ",\"command\":\"move-experts\"}" << std::endl;
-                continue;
-            }
-        } else if (op == "reset") c.reset();
+        else if (op == "reset") c.reset();
         else throw std::runtime_error("unknown command");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         std::cout << "{\"event\":\"done\",\"position\":" << c.position << ",\"context\":" << c.limit()

@@ -181,6 +181,10 @@ public:
         err = "이 모델은 레이어 슬롯 상한을 지원하지 않습니다.";
         return false;
     }
+    virtual bool set_margins(double, double, std::string& err) {
+        err = "이 모델은 실시간 여유 메모리 조정을 지원하지 않습니다.";
+        return false;
+    }
     virtual void set_lru_policy(int win, int min_miss, bool cpu_first = true) { (void)win; (void)min_miss; (void)cpu_first; }
 
 };

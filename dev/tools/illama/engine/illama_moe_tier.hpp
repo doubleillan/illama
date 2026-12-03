@@ -447,6 +447,8 @@ public:
     bool build_arena_ranked(const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
     /// VRAM slot budget for a cache not opened yet (deferred seed: measured after the prompt freed its buffers)
     void set_slot_gib(double gib);
+    /// Update the physical RAM floor (GiB) live for subsequent arena grow/shrink checks.
+    void set_mem_floor_gib(double gib);
     /// Turn the VRAM expert cache on/off for the NEXT seed (off: the arena + file tier serve every miss - slower
     /// decode, no VRAM).  An ALREADY OPEN cache is not dropped by this; release_cache() does that.
     void set_cache_enabled(bool on);

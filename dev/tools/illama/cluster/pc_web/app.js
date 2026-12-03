@@ -131,7 +131,13 @@ function renderMonitor(pcs,forceResidency=false,pcExec=null,fromNodes=false){
      lastPcExec.pc_settings=lastPcExec.pc_settings||{};
      if(r.values&&Object.keys(r.values).length)lastPcExec.pc_settings[pcKey]=r.values;
      else delete lastPcExec.pc_settings[pcKey];
-     notice(`${pc.name} 실행 설정을 저장했습니다. 다음 모델 적재부터 적용됩니다.`);
+     if(r.live_applied){
+      const msg=values.threads!=null?`${pc.name} 여유 메모리를 실시간 반영했습니다. (CPU 스레드는 다음 적재 시 반영)`:`${pc.name} 실행 설정을 저장하고 실시간 반영했습니다.`;
+      notice(msg);
+      await pollMonitor(true);
+     }else{
+      notice(`${pc.name} 실행 설정을 저장했습니다. 다음 모델 적재부터 적용됩니다.`);
+     }
     }catch(e){notice(e.message,true);}finally{saveBtn.disabled=false;}
    };
    grid.append(saveBtn);

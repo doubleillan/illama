@@ -500,9 +500,13 @@ class Native:
                     '--layers', f'0:{split}' if role == 'front' else f'{split}:{n_layers}'] + \
                    (['--next', f'{host}:{port}'] if role == 'front' else ['--bind', host, '--port', str(port)]) + ds_options(cfg, digest)
         self.events = queue.Queue()
+        self.control_events = queue.Queue()
         self.listening = threading.Event()
         self.errors = deque(maxlen=40)
         self.guard = threading.Lock()
+        self.control_guard = threading.Lock()
+        self.stdin_lock = threading.Lock()
+        self.can_live_control = False
         self.slot_limit_guard = threading.Lock()
         self.layer_slot_limits = {}
         self.layer_slot_defaults = {}
@@ -556,8 +560,11 @@ class Native:
                                 record.write(json.dumps(dict(event, recorded_at=time.time(), pid=self.proc.pid, role=role, model_id=digest, cpu=cfg.get('cpu',False), threads=cfg['threads'], span=cfg['span'], batch_ceiling=cfg['batch'], speculation=cfg.get('speculation','off'))) + '\n')
                         except OSError as exc: self.errors.append('Metrics log write failed: '+str(exc))
                     if event.get('event') == 'stage': self.stage = {'ms': event.get('ms'), 'tokens': event.get('tokens')}
+                    elif self.can_live_control and event.get('command') in ('move-experts', 'set-layer-slot-limits', 'set-lru-policy', 'set-margins'):
+                        self.control_events.put(event)
                     else: self.events.put(event)
             self.events.put(None)
+            self.control_events.put(None)
         self.readers = [threading.Thread(target=stderr, daemon=True), threading.Thread(target=stdout, daemon=True)]
         for t in self.readers: t.start()
 
@@ -585,14 +592,31 @@ class Native:
             self.can_ram=event.get('ram_cache') is True
             self.can_vram=event.get('vram_cache') is True
             self.can_layer_slot_limits=event.get('layer_slot_limits') is True
+            self.can_live_control=event.get('live_control') is True
         for field in ('position', 'context', 'capacity'):
             if field in event: setattr(self, 'limit' if field == 'context' else field, event[field])
         return event
 
     def command(self, line, timeout, emit=lambda _: None):
         if self.proc.poll() is not None: raise Problem(self.error(), 502)
-        self.proc.stdin.write(line + '\n'); self.proc.stdin.flush()
+        with self.stdin_lock:
+            self.proc.stdin.write(line + '\n'); self.proc.stdin.flush()
         return self.command_result(timeout, emit)
+
+    def live_control(self, line, timeout):
+        """Send a live residency/margin command without waiting for an in-flight generate() to finish."""
+        with self.control_guard:
+            if self.proc.poll() is not None: raise Problem(self.error(), 502)
+            with self.stdin_lock:
+                self.proc.stdin.write(line + '\n'); self.proc.stdin.flush()
+            try:
+                event = self.control_events.get(timeout=timeout + 10)
+            except queue.Empty:
+                raise Problem('실시간 제어 응답 시간이 초과되었습니다.', 504) from None
+            if event is None: raise Problem(self.error(), 502)
+            if event.get('event') == 'error':
+                raise Problem(str(event.get('error') or 'Engine control rejected.'), 400 if event.get('recoverable') else 502)
+            return event
 
     def command_result(self, timeout, emit=lambda _: None):
         while True:
@@ -1828,11 +1852,16 @@ class Controller:
                 'pc_exec': self.pc_exec_settings()}
 
     def front_control(self, front, line, timeout):
-        # Generation owns this lock for its entire request, including the gaps
-        # between prompt and decode commands on the same event queue.
+        # Live-control-capable engines execute residency/margin commands cleanly at token boundaries
+        # even while phase == 'busy' (mid-generation), without contending on front.guard!
         with self.guard:
-            if self.front is not front or self.front_state['phase'] != 'ready' or not front.guard.acquire(blocking=False):
-                raise Problem('실행 준비가 되지 않았거나 다른 요청을 처리 중입니다.', 409)
+            active_ok = (self.front is front and self.front_state['phase'] in ('ready', 'busy'))
+            use_live = active_ok and getattr(front, 'can_live_control', False)
+            if not use_live:
+                if self.front is not front or self.front_state['phase'] != 'ready' or not front.guard.acquire(blocking=False):
+                    raise Problem('실행 준비가 되지 않았거나 다른 요청을 처리 중입니다.', 409)
+        if use_live:
+            return front.live_control(line, timeout)
         draining = False
         try:
             return front.command(line, timeout)
@@ -2307,7 +2336,31 @@ class Controller:
                 else:
                     defaults.pop(pc_id, None)
                 self.persist()
-            return {'saved': True, 'pc': pc_id, 'values': cleaned, 'remote_synced': pc_id != 'local', 'reload': False}
+            live_applied = False
+            live_error = ''
+            front = getattr(self, 'front', None)
+            if (front is not None and getattr(front, 'proc', None) is not None and front.proc.poll() is None
+                    and ('ram-margin-gib' in cleaned or 'vram-margin-gib' in cleaned)):
+                target_layer = 0 if pc_id == 'local' else None
+                try:
+                    snap = runtime_residency.snapshot(self)
+                    for row in (snap.get('rows') or []):
+                        if row.get('part') == 'experts' and (row.get('pc') or 'local') == pc_id and row.get('layer') is not None:
+                            target_layer = int(row['layer'])
+                            break
+                except Exception:
+                    pass
+                if target_layer is not None:
+                    ram_mib = int(round(cleaned['ram-margin-gib'] * 1024)) if 'ram-margin-gib' in cleaned else -1
+                    vram_mib = int(round(cleaned['vram-margin-gib'] * 1024)) if 'vram-margin-gib' in cleaned else -1
+                    try:
+                        self.front_control(front, f'set-margins {target_layer} {ram_mib} {vram_mib}', 30)
+                        runtime_residency.invalidate(self)
+                        live_applied = True
+                    except Exception as exc:
+                        live_error = str(exc)
+            return {'saved': True, 'pc': pc_id, 'values': cleaned, 'remote_synced': pc_id != 'local',
+                    'live_applied': live_applied, 'live_error': live_error, 'reload': False}
 
         with self.guard:
             pc_map = copy.deepcopy(self.saved.get('pc_exec_defaults', {}))

@@ -665,6 +665,45 @@ struct Stage {
             }
         }
     }
+    bool set_live_margins(double ram_gib, double vram_gib, std::string& err) {
+        bool changed = false;
+        if (ram_gib > 0.0 && std::isfinite(ram_gib)) {
+            options.ram_margin = ram_gib;
+            if (tier) tier->set_mem_floor_gib(ram_gib);
+            changed = true;
+            if (!options.cpu && options.ram_dynamic && !ram_stuck && tier) {
+#ifdef _WIN32
+                SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+#endif
+                const double avail = ram_available_gib();
+                const double def = options.ram_margin - avail;
+                if (def > 0.05 && tier->arena_gib() > 0) {
+                    shrink_ram(def, "live margin");
+                } else if (tier->file_tier() > 0) {
+                    const double spare = avail - options.ram_margin - async_ram_headroom(options);
+                    if (spare >= 1.5) grow_ram(spare, "live margin");
+                }
+            }
+        }
+        if (vram_gib > 0.0 && std::isfinite(vram_gib)) {
+            options.margin = vram_gib;
+            changed = true;
+            if (!options.cpu && options.vram_dynamic && tier) {
+                const double vfree = free_gib();
+                const double vdef = options.margin - vfree;
+                if (vdef > 0.05 && cache_gib > 0) {
+                    resize_cache(std::max(0.0, cache_gib - vdef - 0.25), "live margin");
+                } else if (vfree > options.margin + 1.0) {
+                    resize_cache(cache_gib + (vfree - options.margin - 0.5), "live margin");
+                }
+            }
+        }
+        if (!changed) { err = "변경할 여유 용량 값이 없습니다."; return false; }
+        std::fprintf(stderr, "cluster: live margins updated (RAM margin=%.2f GiB, VRAM margin=%.2f GiB)\n",
+                     options.ram_margin, options.margin);
+        report_placement(true);
+        return true;
+    }
     ~Stage() {
         if (tier) {
             const auto & t = tier->stats();

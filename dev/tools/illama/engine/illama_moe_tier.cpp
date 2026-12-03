@@ -2406,6 +2406,15 @@ bool IllamaMoeTier::build_arena_ranked(const std::vector<std::pair<int32_t, int3
 }
 
 void IllamaMoeTier::set_slot_gib(double gib) { im_->cfg.slot_gib = gib; }
+void IllamaMoeTier::set_mem_floor_gib(double gib) {
+    if (!im_ || !std::isfinite(gib) || gib < 0.0) return;
+    im_->cfg.mem_floor_gib = gib;
+#if defined(ILLAMA_MOE_CUDA)
+    if (im_->gpu && im_->gpu->arena.owner && im_->gpu->arena.owner->segmented) {
+        im_->gpu->arena.owner->mem_floor_bytes = (uint64_t) (gib * 1073741824.0) + (512ull << 20);
+    }
+#endif
+}
 
 void IllamaMoeTier::set_cache_enabled(bool on) {
     if (!im_) return;

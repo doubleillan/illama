@@ -263,6 +263,10 @@ public:
         s_->report_placement(true);
         return true;
     }
+    bool set_margins(double ram_margin_gib, double vram_margin_gib, std::string& err) override {
+        if (!s_) { err = "스테이지가 초기화되지 않았습니다."; return false; }
+        return s_->set_live_margins(ram_margin_gib, vram_margin_gib, err);
+    }
 
 private:
     struct Journal {int pos,next=-1;std::vector<cluster::Stage::Undo> undo;};
