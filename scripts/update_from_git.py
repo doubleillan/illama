@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -243,6 +245,69 @@ def verify_and_install_zip(zip_path: Path) -> None:
             raise RuntimeError(f"No illama.exe found inside {zip_path}")
 
 
+def _github_token_from_git() -> str | None:
+    """Read the existing GitHub HTTPS credential from Git's credential helper (same auth as git pull)."""
+    for env_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        tok = (os.environ.get(env_key) or "").strip()
+        if tok:
+            return tok
+    try:
+        r = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n\n",
+            text=True,
+            capture_output=True,
+            cwd=str(ROOT),
+            timeout=15,
+        )
+        if r.returncode == 0:
+            for line in (r.stdout or "").splitlines():
+                if line.startswith("password="):
+                    pw = line.split("=", 1)[1].strip()
+                    if pw:
+                        return pw
+    except Exception:
+        pass
+    return None
+
+
+def _download_github_release_asset(owner: str, repo: str, asset_name: str, dst: Path) -> bool:
+    """Download a release asset via GitHub REST API (supports both public and private repos)."""
+    token = _github_token_from_git()
+    headers = {"User-Agent": "illama-updater", "Accept": "application/vnd.github+json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/latest"
+    req = urllib.request.Request(api_url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        rel = json.loads(resp.read().decode("utf-8"))
+
+    asset = next((a for a in rel.get("assets", []) if a.get("name") == asset_name), None)
+    if asset is None:
+        raise RuntimeError(f"Release '{rel.get('tag_name')}' does not contain asset '{asset_name}'")
+
+    dl_url = asset["url"] if token else asset["browser_download_url"]
+    dl_headers = {"User-Agent": "illama-updater", "Accept": "application/octet-stream"}
+    if token:
+        dl_headers["Authorization"] = f"Bearer {token}"
+
+    print(f"  Downloading {asset_name} from release '{rel.get('tag_name')}' ({asset.get('size', 0) / 1048576:.2f} MiB)...")
+    class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if new_req is not None:
+                new_req.remove_header("Authorization")
+                new_req.remove_header("Accept")
+            return new_req
+
+    opener = urllib.request.build_opener(_StripAuthOnRedirect())
+    dl_req = urllib.request.Request(dl_url, headers=dl_headers)
+    with opener.open(dl_req, timeout=300) as resp, dst.open("wb") as out:
+        shutil.copyfileobj(resp, out, length=1 << 20)
+    return True
+
+
 def step_update_binaries(bin_source: str | None) -> None:
     print("[3/3] Checking engine binaries...")
     src_spec = (bin_source or "").strip()
@@ -259,23 +324,25 @@ def step_update_binaries(bin_source: str | None) -> None:
 
     if src_spec.startswith("gh:"):
         repo = src_spec[3:].strip()
+        if "/" not in repo:
+            raise RuntimeError(f"Invalid gh: spec (expected gh:owner/repo): {src_spec}")
+        owner, name = repo.split("/", 1)
         with tempfile.TemporaryDirectory(prefix="illama-gh-") as td:
-            r = subprocess.run(
-                ["gh", "release", "download", "--repo", repo, "--pattern", "illama-bin-win-x64.zip", "--dir", td],
-                text=True,
-                capture_output=True,
-            )
-            if r.returncode != 0:
-                raise RuntimeError(f"gh release download failed:\n{(r.stderr or r.stdout).strip()}")
-            verify_and_install_zip(Path(td) / "illama-bin-win-x64.zip")
+            zpath = Path(td) / "illama-bin-win-x64.zip"
+            _download_github_release_asset(owner, name, "illama-bin-win-x64.zip", zpath)
+            verify_and_install_zip(zpath)
         return
 
     if src_spec.startswith(("http://", "https://")):
+        m = re.match(r"^https?://github\.com/([^/]+)/([^/]+)/releases/(?:latest/download|download/[^/]+)/([^/?#]+)", src_spec)
         with tempfile.TemporaryDirectory(prefix="illama-dl-") as td:
-            zpath = Path(td) / "illama-bin-win-x64.zip"
-            print(f"  Downloading {src_spec} ...")
+            zpath = Path(td) / (m.group(3) if m else "illama-bin-win-x64.zip")
             try:
-                urllib.request.urlretrieve(src_spec, zpath)
+                if m:
+                    _download_github_release_asset(m.group(1), m.group(2), m.group(3), zpath)
+                else:
+                    print(f"  Downloading {src_spec} ...")
+                    urllib.request.urlretrieve(src_spec, zpath)
             except Exception as exc:
                 if used_default and "404" in str(exc):
                     print("  [SKIP] GitHub Release(latest)에 아직 바이너리 ZIP이 없습니다 (소스만 업데이트됨).")
