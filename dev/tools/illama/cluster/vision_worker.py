@@ -26,8 +26,6 @@ def start_encoder(request, *, resident=False):
         args += ['--sve-output']
     if request.get('device') == 'cuda':
         args += ['--gpu']
-    if not resident:
-        args += ['--no-warmup']
     encoder = subprocess.Popen(args, env=engine_env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=sys.stderr, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     try:
@@ -43,8 +41,12 @@ def start_encoder(request, *, resident=False):
             except (OSError, subprocess.TimeoutExpired):
                 encoder.kill()
                 encoder.wait(timeout=10)
-        encoder.stdin.close()
-        encoder.stdout.close()
+        for pipe in (encoder.stdin, encoder.stdout):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
 
 
 def encode(encoder, images):
