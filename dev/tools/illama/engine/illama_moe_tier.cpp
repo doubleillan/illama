@@ -4815,7 +4815,14 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
 struct ChunkProf { double file_gb = 0, rd_busy = 0; double wall = 0, file = 0, file_rd = 0, wait_copied = 0, sync = 0, kern = 0, resident_kern = 0; int64_t calls = 0, launches = 0;
                    double tc = 0, tc_gb = 0; int64_t tc_launches = 0, mmq_subruns = 0; };   // + the PTQ1_0 -> Q2_0 transcode inside MMQ
 ChunkProf g_cprof;
-bool chunk_prof() { static const bool on = [] { const char* e = std::getenv("MIMO_CHUNK_PROF"); return e && *e == '1'; }(); return on; }
+bool chunk_prof() {
+    static const bool on = [] {
+        const char* e = std::getenv("ILLAMA_CHUNK_PROF");
+        if (!e) e = std::getenv("MIMO_CHUNK_PROF");
+        return e && *e == '1';
+    }();
+    return on;
+}
 
 #if defined(MOE_MOE_MMQ)
 // run_chunk MMQ on PTQ1_0 (type 143, not an MMQ type): the run's ternary matrices are transcoded on the card into
@@ -5068,7 +5075,8 @@ bool gpu_run_chunk(MoeMoeImpl& im, int64_t layer, int n, const int32_t* ids, con
         host_alloc((void**) &gp.c_hparts, (size_t) n * (size_t) H * 4, "c_hparts");   // the summed rows
     }
     if (!gp.c_ready) {
-        const char* mib = std::getenv("MIMO_CHUNK_STAGE_MIB");
+        const char* mib = std::getenv("ILLAMA_CHUNK_STAGE_MIB");
+        if (!mib) mib = std::getenv("MIMO_CHUNK_STAGE_MIB");
         gp.c_half = (int64_t) (mib ? std::atoll(mib) : 1024) * 1048576;
         gp.c_half = std::max<int64_t>(gp.c_half, im.blob);
         // The stage is a SPEED knob (how many file-tier blobs a chunk streams per wave), not a requirement: size it
@@ -5971,6 +5979,149 @@ void IllamaMoeTier::release_cache() {
     im_->admitted = 0;
     im_->pf_n = 0;             // staged prefetches are keyed by expert, not slot - but they belong to the old decode
     im_->vlast.clear();        // the LRU order restarts from the next seed (lru_seed_order)
+#endif
+}
+
+uint64_t IllamaMoeTier::layer_expert_bytes(int64_t layer) const {
+    if (!im_ || layer < 0 || layer >= im_->g.n_layers || !im_->g.routed(layer)) return 0;
+    const int64_t nx = im_->g.n_experts;
+    uint64_t total = 0;
+    for (int64_t e = 0; e < nx; ++e) {
+        const size_t idx = (size_t) (layer * nx + e);
+        if (!im_->cfg.exclude.empty() && idx < im_->cfg.exclude.size() && im_->cfg.exclude[idx]) continue;
+        if (in_remote(layer, e)) continue;
+        total += residency::slot_bytes((uint64_t) im_->bl[(size_t) im_->g.cls(layer, e)]);
+    }
+    return total;
+}
+
+bool IllamaMoeTier::load_layer_group_cache(int64_t lg_lo, int64_t lg_hi, std::string& err) {
+#if !defined(ILLAMA_MOE_CUDA)
+    (void) lg_lo; (void) lg_hi;
+    err = "layer-rotate requires CUDA";
+    return false;
+#else
+    if (!im_ || !im_->gpu || im_->cfg.cpu_only) return true;
+    const auto t0 = now_ms();
+    release_cache();
+    const int64_t nx = im_->g.n_experts;
+    std::vector<std::pair<int32_t, int32_t>> items;
+    std::vector<int64_t> sizes;
+    const int64_t lo = std::max<int64_t>(0, lg_lo);
+    const int64_t hi = std::min<int64_t>(im_->g.n_layers, lg_hi);
+    for (int64_t l = lo; l < hi; ++l) {
+        if (!im_->g.routed(l)) continue;
+        for (int64_t e = 0; e < nx; ++e) {
+            const size_t idx = (size_t) (l * nx + e);
+            if (!im_->cfg.exclude.empty() && idx < im_->cfg.exclude.size() && im_->cfg.exclude[idx]) continue;
+            if (in_remote(l, e)) continue;
+            items.emplace_back((int32_t) l, (int32_t) e);
+            sizes.push_back(im_->bl[(size_t) im_->g.cls(l, e)]);
+        }
+    }
+    if (items.empty()) return true;
+    if (im_->cfg.cuda_device >= 0 && cudaSetDevice(im_->cfg.cuda_device) != cudaSuccess) {
+        err = "layer-rotate: cudaSetDevice failed";
+        return false;
+    }
+    auto cache = std::make_unique<illama::core::ExpertCache>();
+    if (!cache->open_sized(sizes, im_->g.n_layers, im_->g.n_experts, err)) {
+        return false;
+    }
+    Gpu& gp = *im_->gpu;
+    std::vector<std::array<int64_t, 3>> fjobs;
+    int64_t ram_cnt = 0;
+    for (const auto& le : items) {
+        const int32_t s = cache->admit(le.first, le.second);
+        if (s < 0) break;
+        const uint8_t* ap = gp.arena.ptr(le.first, le.second);
+        const size_t bl = (size_t) im_->bl[(size_t) im_->g.cls(le.first, le.second)];
+        if (ap) {
+            ck(cudaMemcpyAsync(cache->device_slot(s), ap, bl, cudaMemcpyHostToDevice, gp.s), "layer-rotate ram h2d");
+            ++ram_cnt;
+        } else {
+            fjobs.push_back({(int64_t) s, (int64_t) le.first, (int64_t) le.second});
+        }
+    }
+    if (!fjobs.empty()) {
+        const int nt = std::min<int>(8, (int) fjobs.size());
+        std::atomic<size_t> next{0};
+        std::atomic<bool> failed{false};
+        std::mutex mu;
+        std::vector<std::thread> th;
+        const size_t scratch_bytes = im_->cfg.resident_load ? im_->blobs->read_staged_scratch() : 0;
+        for (int c = 0; c < nt; ++c) {
+            th.emplace_back([&]() {
+                uint8_t* hbuf = nullptr;
+                if (cudaMallocHost((void**) &hbuf, (size_t) im_->blob) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    failed = true;
+                    return;
+                }
+                void* raw = nullptr;
+                if (scratch_bytes && moe_sys::posix_memalign(&raw, 4096, scratch_bytes) != 0) {
+                    cudaFreeHost(hbuf);
+                    failed = true;
+                    return;
+                }
+                std::unique_ptr<void, void(*)(void*)> scratch(raw, moe_sys::aligned_free);
+                cudaStream_t st = nullptr;
+                cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
+                for (;;) {
+                    if (failed.load(std::memory_order_relaxed)) break;
+                    const size_t i = next.fetch_add(1);
+                    if (i >= fjobs.size()) break;
+                    const int32_t s = (int32_t) fjobs[i][0];
+                    const int32_t l = (int32_t) fjobs[i][1];
+                    const int32_t e = (int32_t) fjobs[i][2];
+                    const size_t bl = (size_t) im_->bl[(size_t) im_->g.cls(l, e)];
+                    try {
+                        if (im_->cfg.resident_load) im_->blobs->read_resident(l, e, hbuf, (uint8_t*) raw, scratch_bytes);
+                        else im_->blobs->read(l, e, hbuf);
+                    } catch (...) {
+                        failed = true;
+                        break;
+                    }
+                    if (cudaMemcpyAsync(cache->device_slot(s), hbuf, bl, cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                        cudaStreamSynchronize(st) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        failed = true;
+                        break;
+                    }
+                }
+                if (st) cudaStreamDestroy(st);
+                cudaFreeHost(hbuf);
+            });
+        }
+        for (auto& t : th) t.join();
+        if (failed.load()) {
+            err = "layer-rotate: file-tier expert load failed";
+            return false;
+        }
+    }
+    ck(cudaStreamSynchronize(gp.s), "layer-rotate sync");
+    const double gib = (double) cache->bytes() / 1073741824.0;
+    const int64_t total_loaded = (int64_t) items.size();
+    gp.cache = std::move(cache);
+    im_->admitted = total_loaded;
+    std::fprintf(stderr, "layer-rotate: loaded layers [%lld,%lld) (%lld experts, %.2f GiB VRAM; %lld RAM DMA, %zu SSD) in %.0f ms\n",
+                 (long long) lo, (long long) hi, (long long) total_loaded, gib, (long long) ram_cnt, fjobs.size(), now_ms() - t0);
+    return true;
+#endif
+}
+
+bool IllamaMoeTier::restore_ranked_cache(double target_gib, std::string& err) {
+#if !defined(ILLAMA_MOE_CUDA)
+    (void) target_gib; (void) err;
+    return true;
+#else
+    if (!im_ || !im_->gpu || im_->cfg.cpu_only) return true;
+    release_cache();
+    im_->cfg.slot_gib = std::max(0.0, target_gib);
+    im_->cfg.no_cache = (im_->cfg.slot_gib <= 0.0);
+    if (im_->cfg.no_cache) return true;
+    auto saved_rank = im_->residency_rank;
+    return seed_from_ranked(saved_rank, err);
 #endif
 }
 

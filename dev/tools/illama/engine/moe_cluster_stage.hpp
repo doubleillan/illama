@@ -64,6 +64,7 @@ struct Options {
     bool batch_auto = false;
     bool cpu = false, enc_skip = true, async_copy = false, vram_dynamic = true, ram_dynamic = true, vram_phase = true;
     std::string prefix_dir, speculation="off", draft_sidecar, engram_cache="legacy", engram_io="pread", dump_all;
+    std::string prefill_mode="async-chunk";   ///< async-chunk | sync-chunk | layer-rotate
     // DSpark routed experts: count each block's picks into draft_count, or load only the draft_keep_k most-used of a
     // counts file (ILLAMA_DSPARK_COUNT / ILLAMA_DSPARK_KEEP of moe_dspark); drafts are verified, so only acceptance moves
     std::string draft_count, draft_keep;
@@ -74,6 +75,7 @@ struct Options {
 };
 inline Options parse(int argc, char ** argv) {
     Options a;
+    if (const char * pm = std::getenv("ILLAMA_PREFILL_MODE"); pm && *pm) a.prefill_mode = pm;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto value = [&] { require(++i < argc, "missing value for " + k); return std::string(argv[i]); };
@@ -142,6 +144,7 @@ inline Options parse(int argc, char ** argv) {
         else if (k == "--chunk-prefetch") {const auto v=value();require(v=="on"||v=="off","chunk prefetch: on/off");a.chunk_prefetch=v=="on";}
         else if (k == "--chunk-prefetch-gib") a.chunk_prefetch_gib=std::stod(value());
         else if (k == "--chunk-prefetch-min") a.chunk_prefetch_min=std::stoi(value());
+        else if (k == "--prefill-mode") a.prefill_mode=value();
         else if (k == "--async-copy") a.async_copy=true;
         else if (k == "--cpu") a.cpu = true;
         else if (k == "--no-enc-skip") a.enc_skip = false;
@@ -154,6 +157,8 @@ inline Options parse(int argc, char ** argv) {
     require(a.context >= 1 && a.context <= a.capacity, "context exceeds capacity");
     require(std::isfinite(a.chunk_prefetch_gib) && a.chunk_prefetch_gib>0 && a.chunk_prefetch_min>=2,"invalid chunk prefetch budget/threshold");
     require((!a.lossless_patches && !a.prefix_commit) || a.role=="stage","new transport/commit options require common stage runner");
+    require(a.prefill_mode == "async-chunk" || a.prefill_mode == "sync-chunk" || a.prefill_mode == "layer-rotate",
+            "--prefill-mode: async-chunk, sync-chunk, or layer-rotate");
     require(a.threads >= 1 && a.threads <= 1024 && a.device >= 0, "invalid threads/device");
     require(a.port > 0 && a.port < 65536 && a.timeout >= 1 && a.timeout <= 3600, "invalid port/timeout");
     // Budgets are the operator's: RAM is still bounded by mem_floor_gib at arena build, VRAM by the measured free memory.
@@ -205,7 +210,7 @@ struct Stage {
     double busy_ms = 0;          // layers() + (back) output-head time, cumulative
     int64_t busy_tokens = 0;     // columns those layers() calls processed
     double cache_gib = 0, chunk_gib = 3.0, pass_free = -1;
-    bool reopen = false, prompt_seen = false;
+    bool reopen = false, prompt_seen = false, rotate_active = false;
     void * vram_hold = nullptr;
     // --ram-dynamic (fit_ram): host_gib = the first prompt's pinned bounce / landing pads (learned), kept afterwards
     double host_gib = 2.25, ram_before = -1, ram_pin_ceiling_gib = -1.0;
@@ -568,14 +573,15 @@ struct Stage {
     // resizable VA in place and pulls highest-ranked SSD experts into RAM without moving existing slots.
     static double ram_available_gib() { return (double) moe_sys::mem_available_bytes() / 1073741824.0; }
     static double async_ram_headroom(const Options& o) {
+        double extra = 0.0;
+        if (o.chunk_prefetch) extra += std::max(0.0, o.chunk_prefetch_gib);
+        if (o.prefill_mode != "async-chunk") return extra;
         const char* no_ov = std::getenv("ILLAMA_CLUSTER_NO_OVERLAP");
         const bool overlap_on = !(no_ov && no_ov[0] == '1');
         const char* sa = std::getenv("ILLAMA_PREFILL_STREAM_AHEAD");
         const bool stream_ahead = !(sa && sa[0] == '0');
         const char* akv = std::getenv("ILLAMA_CLUSTER_ASYNC_KV");
         const bool async_kv = o.async_copy || (akv && akv[0] == '1');
-        double extra = 0.0;
-        if (o.chunk_prefetch) extra += std::max(0.0, o.chunk_prefetch_gib);
         if (overlap_on || stream_ahead || async_kv) extra += 1.0;
         return extra;
     }
@@ -705,7 +711,31 @@ struct Stage {
         // Decode can change VRAM/arena residency. Discard prompt prestage and
         // transcode copies before entering it, as the upstream generator does.
         if (n == 1 && chunk_live) { tier->release_chunk(); chunk_live = false; }
-        illama_profile::timed("memory_plan_ms",[&]{fit_ram(n);fit_pass(n,pos);});
+        // Layer-rotation -> decode: release temporary rotation group and restore ranked hot experts into VRAM.
+        if (n == 1 && rotate_active && !options.cpu) {
+            rotate_active = false;
+            const auto t_res = std::chrono::steady_clock::now();
+            tier->release_cache();
+            double restore_gib = std::max(0.0, free_gib() - options.margin - 0.5);
+            if (options.slots > 0) restore_gib = std::min(restore_gib, options.slots);
+            std::string rerr;
+            require(tier->restore_ranked_cache(restore_gib, rerr), rerr);
+            cache_gib = tier->cache_gib();
+            std::fprintf(stderr, "cluster: layer-rotate -> decode: restored ranked VRAM cache %.2f GiB (%lld experts) in %.2f s\n",
+                         cache_gib, (long long) tier->resident(),
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t_res).count());
+            report_placement(true);
+        }
+        const bool use_layer_rotate = !options.cpu && options.prefill_mode == "layer-rotate" && n > std::max(options.draft_max + 1, 8);
+        if (use_layer_rotate) {
+            if (chunk_live) { tier->release_chunk(); chunk_live = false; }
+            tier->release_cache();
+            cache_gib = 0;
+            rotate_active = true;
+            illama_profile::timed("memory_plan_ms", [&]{ fit_ram(n); });
+        } else {
+            illama_profile::timed("memory_plan_ms",[&]{fit_ram(n);fit_pass(n,pos);});
+        }
         if (n > 1) chunk_live = true;
         const int D = (int) dense->geom().n_embd, K = (int) dense->geom().n_used;
         // GPU tier: the experts' weighted sums go straight into the dense half's routed rows (no host round trip per
@@ -738,8 +768,7 @@ struct Stage {
         }
         require(illama_profile::timed("begin_ms",[&]{return continued ? dense->begin_batch_continued(tids.data(),n,pos) : dense->begin_batch(tids.data(),n,pos);}),dense->last_error());
         std::vector<float> routed(rdev ? 0 : (size_t) n * D);
-        for (int l = lo; l < hi; ++l) {
-            if (prefix && l > cut_layer) break;
+        auto run_layer = [&](int l) {
             if(draft && l>=dense->geom().n_layer-3) {
                 std::vector<float> states;require(dense->read_state_cols(0,n,states),dense->last_error());
                 const int j=l-(int)dense->geom().n_layer+3, hc=(int)dense->geom().hc;
@@ -752,7 +781,7 @@ struct Stage {
                 require(kv_only ? dense->attn_router_span_kv(l, c, count) : dense->attn_router_span(l, c, count), dense->last_error());
             }
             if (on_cache) on_cache(l, kv_only);
-            if (kv_only) continue;
+            if (kv_only) return;
             if (rdev) require(n == 1 ? tier->run_to_dev(l, dense->batch_ids(), dense->batch_wts(), dense->batch_fn(), rdev)
                                      : tier->run_chunk_dev(l, n, dense->batch_ids(), dense->batch_wts(), dense->batch_fn(), rdev),
                               "expert computation failed");
@@ -763,8 +792,50 @@ struct Stage {
             }
             for (int c = 0; c < n; c += options.span)
                 require(dense->finish_span(l, c, std::min(options.span, n - c)), dense->last_error());
+        };
+        const int end_l = prefix ? std::min(hi, cut_layer + 1) : hi;
+        if (use_layer_rotate) {
+            // Auto-cutoff layer groups to fit actual free VRAM minus final margin and graph headroom.
+            const double usable_gib = std::max(0.0, free_gib() - options.margin - 1.25);
+            const uint64_t usable_bytes = (uint64_t) (usable_gib * 1073741824.0);
+            std::vector<std::pair<int, int>> groups;
+            int gl = lo;
+            while (gl < end_l) {
+                uint64_t sum = 0;
+                int gr = gl;
+                int routed_in_grp = 0;
+                while (gr < end_l) {
+                    const uint64_t lb = tier->layer_expert_bytes(gr);
+                    if (routed_in_grp > 0 && sum + lb > usable_bytes) break;
+                    sum += lb;
+                    if (lb > 0) ++routed_in_grp;
+                    ++gr;
+                }
+                if (gr == gl) gr = gl + 1;
+                groups.emplace_back(gl, gr);
+                gl = gr;
+            }
+            std::fprintf(stderr, "cluster: layer-rotate prefill: %d tokens, layers [%d,%d) -> %zu group(s) (auto VRAM cutoff %.2f GiB)\n",
+                         n, lo, end_l, groups.size(), usable_gib);
+            for (const auto& grp : groups) {
+                std::string gerr;
+                if (tier->load_layer_group_cache(grp.first, grp.second, gerr)) {
+                    for (int l = grp.first; l < grp.second; ++l) run_layer(l);
+                } else {
+                    // Single-layer fallback if a multi-layer group hit VRAM fragmentation.
+                    std::fprintf(stderr, "cluster: layer-rotate group [%d,%d) fell back to single-layer (%s)\n",
+                                 grp.first, grp.second, gerr.c_str());
+                    for (int l = grp.first; l < grp.second; ++l) {
+                        std::string lerr;
+                        (void) tier->load_layer_group_cache(l, l + 1, lerr);
+                        run_layer(l);
+                    }
+                }
+            }
+        } else {
+            for (int l = lo; l < end_l; ++l) run_layer(l);
         }
-        after_pass();
+        if (!use_layer_rotate) after_pass();
         after_ram();
         report_placement();
     }

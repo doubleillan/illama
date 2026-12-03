@@ -530,8 +530,8 @@ public:
     /// cudaProfilerStart / Stop (nsys --capture-range=cudaProfilerApi); a no-op without CUDA.
     static void profiler(bool on);
     /// A prompt chunk: `n` tokens (any count) of one layer, `ids`/`w` n*top_k token-major, `x`/`out` n*n_embd.  GPU
-    /// tier: every expert on the card - resident from its slot, the rest streamed once per chunk (MiMo prefill;
-    /// MIMO_CHUNK_STAGE_MIB sizes the two streaming halves, default 1024).  CPU tier: token by token.
+    /// tier: every expert on the card - resident from its slot, the rest streamed once per chunk
+    /// (ILLAMA_CHUNK_STAGE_MIB sizes the two streaming halves, default 1024).  CPU tier: token by token.
     bool run_chunk(int64_t layer, int n, const int32_t* ids, const float* w, const float* x, float* out);
     /// run_chunk writing the n * n_embd sums to device memory `out_dev` (same device, e.g. the dense half's chunk
     /// tensor) instead of the host.  GPU tier only.
@@ -564,6 +564,13 @@ public:
     double cache_gib() const;
     // Preserve live slots and refill only newly mapped slots. Between passes only.
     bool resize_cache(double gib, std::string& err);
+    /// Layer-rotation prefill: total aligned VRAM bytes required to hold every routed expert of `layer`.
+    uint64_t layer_expert_bytes(int64_t layer) const;
+    /// Layer-rotation prefill: release current VRAM cache and fully load all routed experts of layers [lg_lo, lg_hi)
+    /// into VRAM without modifying the host RAM arena or saved residency ranking.
+    bool load_layer_group_cache(int64_t lg_lo, int64_t lg_hi, std::string& err);
+    /// Layer-rotation -> decode: release temporary layer-group VRAM and restore ranked hot experts up to `target_gib`.
+    bool restore_ranked_cache(double target_gib, std::string& err);
     /// Xolotl s6 (ILLAMA_SERVE_KEEP_CACHE=1; the cache opens segmented then): give back only the VRAM a small batch
     /// prompt needs instead of the whole cache.  Evicts the cache's TAIL slots (the lowest-ranked seeds) until
     /// `need_bytes` are free, remembering slot -> expert; returns the number evicted (0: it already fits), or -1 when

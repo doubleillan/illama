@@ -2760,7 +2760,17 @@ function renderRunSettings(view) {
   coreSec.grid.append(numberControl('batch','배치 크기 (-b)',1,view.dspark?512:4096));
   coreSec.grid.append(numberControl('ubatch','마이크로배치 (-ub)',1,4096));
   coreSec.grid.append(row('자동 배치',onOff('batch-auto',own['batch-auto'],'모델 기본값')));
-  coreSec.grid.append(row('프리필 비동기 파이프라이닝',onOff('prefill-async',own['prefill-async'],'기본값 (켜기)')));
+  {
+    const curPm = own['prefill-mode'] || (own['prefill-async'] === false ? 'sync-chunk' : own['prefill-async'] === true ? 'async-chunk' : '');
+    const pm = choice('prefill-mode', ['async-chunk', 'sync-chunk', 'layer-rotate'], curPm, '기본값 (비동기 청크 파이프라이닝)');
+    const pmLabels = {
+      'async-chunk': '비동기 청크 파이프라이닝',
+      'sync-chunk': '동기 청크 (안정·저메모리)',
+      'layer-rotate': '레이어 풀로드 로테이션 (VRAM 자동 컷오프)'
+    };
+    for (const o of pm.options) if (pmLabels[o.value]) o.textContent = pmLabels[o.value];
+    coreSec.grid.append(row('프리필 방식', pm));
+  }
   {
     const curMt = own['moe-tier'] === 'vram' ? 'vram' : 'tier';
     const mt = choice('moe-tier', ['tier', 'vram'], curMt);

@@ -594,7 +594,7 @@ class LlamaBackend:
                 opts = {'context': context, 'batch': stage_batch, 'threads': options.get('threads'), 'performance': options.get('performance', False) is True,
                         # recurrent states the stages keep for a rejected draft: up to the whole verified step (draft + 1)
                         'rollback': draft_max(model, options) + 1 if draft_max(model, options) else 0}
-                opts.update({k:options[k] for k in ('ram-margin','ram-margin-gib','moe-tier','ubatch','prefill-async') if k in options})
+                opts.update({k:options[k] for k in ('ram-margin','ram-margin-gib','moe-tier','ubatch','prefill-async','prefill-mode') if k in options})
                 kv = {'kv-cache': 'int8', **options}
                 if kv.get('kv-cache'):
                     opts['cache_k'] = KV_TYPES[kv['kv-cache']]; opts['cache_v'] = KV_TYPES[kv.get('kv-cache-v') or kv['kv-cache']]
@@ -638,10 +638,12 @@ class LlamaBackend:
             env.pop('ILLAMA_EXPERT_RANK',None)
             if model.get('expert_rank_path'):env['ILLAMA_EXPERT_RANK']=model['expert_rank_path']
             env['ILLAMA_MOE_TIER'] = str(runtime_options.get('moe-tier') or 'auto')
-            prefill_async = runtime_options.get('prefill-async', True) is not False
+            pmode = runtime_options.get('prefill-mode') if runtime_options.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if runtime_options.get('prefill-async') is False else 'async-chunk')
+            prefill_async = (pmode == 'async-chunk')
+            env['ILLAMA_PREFILL_MODE'] = pmode
             env['ILLAMA_CLUSTER_NO_OVERLAP'] = '0' if prefill_async else '1'
             env['ILLAMA_PREFILL_STREAM_AHEAD'] = '1' if prefill_async else '0'
-            if 'prefill-async' in runtime_options:
+            if 'prefill-async' in runtime_options or 'prefill-mode' in runtime_options:
                 env['ILLAMA_CLUSTER_ASYNC_KV'] = '1' if prefill_async else '0'
             if self.chain is not None:
                 env['MOE_CLUSTER_KEY'] = self.chain_key

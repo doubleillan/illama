@@ -431,6 +431,8 @@ def ds_options(cfg, digest, place=True):
     for directory in cfg.get('engram', []) if place else []:
         args += ['--engram', directory]
     if 'batch-auto' in cfg: args += ['--batch-auto', 'on' if cfg['batch-auto'] else 'off']
+    pmode = cfg.get('prefill-mode') if cfg.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if cfg.get('prefill-async') is False else 'async-chunk')
+    args += ['--prefill-mode', pmode]
     if cfg.get('vision'): args += ['--vision']
     if cfg.get('async-copy'): args += ['--async-copy']
     if place and cfg.get('cpu'): args += ['--cpu']
@@ -507,7 +509,9 @@ class Native:
         self.history = []   # the tokens in the engine's KV after the last completed request (prompt + generated)
         log = data / ('native-' + role + '.log')
         env = dict(layout.engine_env(), ILLAMA_LOCAL_EXECUTION_LOOP='1', MOE_CLUSTER_KEY=key, ILLAMA_PROFILE_FLAG=str((data/'profile-bottlenecks.flag').resolve()))
-        prefill_async = cfg.get('prefill-async', True) is not False
+        pmode = cfg.get('prefill-mode') if cfg.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if cfg.get('prefill-async') is False else 'async-chunk')
+        prefill_async = (pmode == 'async-chunk')
+        env['ILLAMA_PREFILL_MODE'] = pmode
         env['ILLAMA_CLUSTER_NO_OVERLAP'] = '0' if prefill_async else '1'
         env['ILLAMA_PREFILL_STREAM_AHEAD'] = '1' if prefill_async else '0'
         if isinstance(lru_policy, dict):
@@ -1173,7 +1177,7 @@ class Controller:
         if model_id==app_api.MODEL_ID or (isinstance(model_id,str) and (self.catalog.get(model_id) or {}).get('engine')=='moe'):
             # DeepSeek (its two-PC run or a layout of its files): drafting, DSpark and the draft size (its engine keeps the KV in Q8_0); the other values are each PC's profile
             if not isinstance(v,dict): raise Problem('모델 실행 설정은 객체 형식이어야 합니다.')
-            unknown=set(v)-{'draft','dspark','draft-max','context','batch','ubatch','batch-auto','prefill-async','threads','kv-cache','moe-tier','mmproj-device','mmproj-load-mode',*model_modules.KEYS}
+            unknown=set(v)-{'draft','dspark','draft-max','context','batch','ubatch','batch-auto','prefill-async','prefill-mode','threads','kv-cache','moe-tier','mmproj-device','mmproj-load-mode',*model_modules.KEYS}
             if unknown: raise Problem('DeepSeek 실행 설정에서 지원하지 않는 항목: '+', '.join(sorted(map(str,unknown))))
             checked={}
             entry=self.catalog.get(model_id) or {'path':self.saved['profiles']['front']['model'],'engine':'moe'}
@@ -1186,6 +1190,9 @@ class Controller:
                     checked[k]=value;continue
                 if k=='moe-tier':
                     if value not in ('auto','tier','vram'):raise Problem('지원하지 않는 가중치 관리 방식입니다.')
+                    checked[k]=value;continue
+                if k=='prefill-mode':
+                    if value not in ('async-chunk','sync-chunk','layer-rotate'):raise Problem('프리필 방식은 async-chunk, sync-chunk, layer-rotate 중 하나여야 합니다.')
                     checked[k]=value;continue
                 if k=='mmproj-load-mode':
                     from vision_lifecycle import load_mode
@@ -1204,7 +1211,7 @@ class Controller:
                 if k=='context' and value%256:raise Problem('DeepSeek 컨텍스트는 256의 배수여야 합니다.')
                 checked[k]=int(value)
             return checked
-        allowed={'context','batch','ubatch','batch-auto','prefill-async','draft','draft-max','threads','vram-margin','vram-margin-gib','ram-margin','ram-margin-gib',
+        allowed={'context','batch','ubatch','batch-auto','prefill-async','prefill-mode','draft','draft-max','threads','vram-margin','vram-margin-gib','ram-margin','ram-margin-gib',
                  'kv-cache','kv-cache-v','cache-storage','moe-tier','performance','specialized-kernels','mmproj-device','mmproj-threads','mmproj-load-mode',*model_modules.KEYS}
         if not isinstance(model_id,str) or model_id not in self.catalog.refresh():
             raise Problem('등록되지 않은 모델입니다. 모델 목록을 새로고침하십시오: '+str(model_id))
@@ -1222,6 +1229,9 @@ class Controller:
                 checked[k]=value;continue
             if k=='moe-tier':
                 if value not in ('auto','tier','vram'): raise Problem('MoE 가중치 관리 방식은 auto, tier 또는 vram이어야 합니다.')
+                checked[k]=value;continue
+            if k=='prefill-mode':
+                if value not in ('async-chunk','sync-chunk','layer-rotate'): raise Problem('프리필 방식은 async-chunk, sync-chunk, layer-rotate 중 하나여야 합니다.')
                 checked[k]=value;continue
             if k=='mmproj-load-mode':
                 from vision_lifecycle import load_mode
@@ -1313,7 +1323,7 @@ class Controller:
             front_eff = {k:v for k,v in self.saved['profiles']['front'].items() if k in ('context','batch','batch-auto','threads')}
             eff_batch = own.get('batch', front_eff.get('batch', 512))
             return {'engine_kind':'moe', 'controls':model_modules.settings_controls('moe'),
-                    'model': model_id, 'saved': own, 'settings': {**front_eff, 'kv-cache':'int8', 'ubatch': eff_batch, 'prefill-async': True, **own}, 'modules':model_modules.view(self.catalog,self.catalog.get(model_id) or {'path':self.saved['profiles']['front']['model'],'engine':'moe'}), 'native': False, 'preset': False,
+                    'model': model_id, 'saved': own, 'settings': {**front_eff, 'kv-cache':'int8', 'ubatch': eff_batch, 'prefill-async': True, 'prefill-mode': 'async-chunk', **own}, 'modules':model_modules.view(self.catalog,self.catalog.get(model_id) or {'path':self.saved['profiles']['front']['model'],'engine':'moe'}), 'native': False, 'preset': False,
                     'draft': True, 'mtp': False, 'dspark': True, 'draft_max': NUMBERS['draft-max'][1], 'kv_types': ['fp16','int8','q4_0'], 'kv_v': False,
                     'context_length': self.saved['profiles']['front'].get('capacity'), 'loaded': bool(self.session)}
         entry = self.catalog.get(model_id) if isinstance(model_id, str) else None
@@ -1326,7 +1336,7 @@ class Controller:
         eff_ubatch = own.get('ubatch', 128 if base else eff_batch)
         return {'engine_kind':'native' if entry.get('native_config') else 'llama',
                 'controls':model_modules.settings_controls('native' if entry.get('native_config') else 'llama'),
-                'model': model_id, 'saved': own, 'settings': {'batch': eff_batch, 'ubatch': eff_ubatch, 'prefill-async': True, **eff_settings, 'kv-cache': engines.model_kv(entry, own)},
+                'model': model_id, 'saved': own, 'settings': {'batch': eff_batch, 'ubatch': eff_ubatch, 'prefill-async': True, 'prefill-mode': 'async-chunk', **eff_settings, 'kv-cache': engines.model_kv(entry, own)},
                 'native': bool(entry.get('native_config')), 'preset': bool(base),
                 'effective_threads':model_modules.native_cpu_threads(layout.load_native(entry['native_config']), own) if entry.get('native_config') else own.get('threads'),
                 'modules': model_modules.view(self.catalog, entry),
@@ -1664,6 +1674,8 @@ class Controller:
         opts = {'context': number(options.get('context', 32768), 256, 1048576), 'batch': stage_batch, 'mix': options.get('mix') is True}
         if 'prefill-async' in options and type(options['prefill-async']) is bool:
             opts['prefill-async'] = options['prefill-async']
+        if options.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate'):
+            opts['prefill-mode'] = options['prefill-mode']
         if 'performance' in options:
             if type(options['performance']) is not bool: raise Problem('performance must be a boolean')
             opts['performance'] = options['performance']
@@ -2769,7 +2781,7 @@ class Controller:
         the speculation and its draft size, which the other PCs' stages take from here"""
         cfg = self.pc_profile(role)
         if settings is None: settings = self.saved.get('local_models', {}).get(app_api.MODEL_ID, {})
-        for key in ('context','batch','batch-auto','threads','kv-cache'):
+        for key in ('context','batch','batch-auto','threads','kv-cache','prefill-async','prefill-mode'):
             if key in settings:cfg[key]=settings[key]
         if 'context' in settings:cfg['capacity']=settings['context']
         if getattr(self,'_vision_mode',False):cfg['vision']=True
@@ -3285,7 +3297,8 @@ class Controller:
                 chunk_size = 2048
                 prompt_count = max(0, replay_from - kept)
                 ds_settings = self.saved.get('model_settings', {}).get(app_api.MODEL_ID, {})
-                prefill_async = ds_settings.get('prefill-async', True) is not False
+                pmode = ds_settings.get('prefill-mode') if ds_settings.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if ds_settings.get('prefill-async') is False else 'async-chunk')
+                prefill_async = (pmode == 'async-chunk')
                 if prompt_count < len(new) or (not prefill_async and not mapped and len(new) > chunk_size):
                     prefill_ms = 0.0
                     prefill_stage_ms = 0.0
