@@ -2957,8 +2957,23 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.n_outputs_max = params.n_parallel;
     result.n_outputs_max_per_seq = 1;
 
+    const bool spec_mtp = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        });
+    const bool has_block_draft = std::any_of(
+        params.speculative.types.begin(), params.speculative.types.end(),
+        [](common_speculative_type t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
+        });
+
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
+    } else if (spec_mtp && !has_draft && !has_block_draft && result.n_ubatch > 64) {
+        // An MTP draft context decodes 1 token during drafting and chunks catch-up batches;
+        // inheriting a 512+ target ubatch reserves multi-GiB QSA/mask compute buffers at long contexts.
+        result.n_ubatch = 64;
     }
 
     // the MoE cache is only used by the target context
@@ -2967,11 +2982,6 @@ common_params common_base_params_to_speculative(const common_params & params) {
     // dflash/dspark decode the whole noise block in a single pass and sample every block position on the backend
     // TODO: refactor such properties to be announced by the speculative types
     //       something like `struct common_speculative_type_props common_speculative_type_get_props(...);`
-    const bool has_block_draft = std::any_of(
-        params.speculative.types.begin(), params.speculative.types.end(),
-        [](common_speculative_type t) {
-            return t == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH || t == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK;
-        });
     if (has_block_draft) {
         // per-seq output positions: DFlash decodes anchor + n_max masks (n_max + 1); DSpark n_max -> +1 covers both
         const int32_t per_seq = std::max(1, params_spec.n_max + 1);

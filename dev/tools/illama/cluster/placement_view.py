@@ -280,19 +280,74 @@ def ranges(values):
     return result
 
 
-def attach(process, text, reports,resident=None):
-    snapshot = latest(text)
-    rows = snapshot['rows'] if snapshot else tensor_rows(reports,resident)
-    rows = [dict(row) for row in rows]
-    # When an embedded llama-stage shares a process with head-only illama serve,
-    # llama-stage's ILLAMA_PLACEMENT covers the stage's layers while illama serve's
-    # ILLAMA_RESIDENCY covers the output head / MTP weights (common/mtp). Merge
-    # those non-overlapping head rows so they are not misclassified as engine overhead.
-    if snapshot and snapshot.get('engine') == 'llama-stage' and reports:
+def _merge_snapshot_reports(rows, snapshot, reports, resident):
+    """Fill snapshot blind spots (draft context, head tensors, OS-resident mmap pages)."""
+    if not reports:
+        return
+    if snapshot.get('engine') == 'llama-stage':
         have_kinds = {(r.get('kind'), r.get('device')) for r in rows}
         for extra in tensor_rows(reports, resident):
             if extra.get('kind') in ('common', 'mtp') and (extra.get('kind'), extra.get('device')) not in have_kinds:
                 rows.append(extra)
+    # Include draft context KV/compute (and standalone draft weights) missing from stage/serve snapshots.
+    draft_reports = [r for r in reports if r.get('role') == 'draft']
+    if draft_reports and not any(str(r.get('part') or '').startswith('draft ') for r in rows):
+        target_models = {r.get('model_id') for r in reports if r.get('role') != 'draft' and r.get('model_id')}
+        standalone_draft = [r for r in draft_reports if r.get('model_id') not in target_models]
+        if standalone_draft:
+            for extra in tensor_rows(standalone_draft, resident):
+                if extra.get('kind') in ('layers', 'common', 'mtp', 'kv', 'state'):
+                    rows.append(extra)
+        shared_draft = [r for r in draft_reports if r.get('model_id') in target_models]
+        for extra in tensor_rows(shared_draft, resident):
+            if extra.get('kind') in ('kv', 'state'):
+                rows.append(extra)
+    if not resident:
+        return
+    # Attribute QueryWorkingSetEx resident bytes from CPU_Mapped tensors to matching snapshot file rows
+    # so OS-cached mmap payloads (e.g. Engram, token_embd) are not dumped into engine overhead RAM.
+    seen = set()
+    by_group = {}
+    for report in reports:
+        for tensor in report.get('tensors', []):
+            if not tensor.get('host') or 'name' not in tensor:
+                continue
+            key = (tensor.get('buffer_id'), tensor.get('data_id'), tensor['bytes'])
+            if key in seen:
+                continue
+            seen.add(key)
+            kind = tensor.get('kind')
+            layer = tensor.get('layer', -1)
+            if kind == 'layers' and layer < 0:
+                kind = 'common'
+            gkey = (kind, layer, tensor.get('device'))
+            acc = by_group.setdefault(gkey, [0, True])
+            phys = resident.get(key)
+            if phys is None:
+                acc[1] = False
+            else:
+                acc[0] += phys['resident_bytes']
+    for row in rows:
+        if (row.get('file_bytes') or 0) <= 0 or (row.get('ram_allocated_bytes') or 0) > 0:
+            continue
+        if row.get('ram_bytes') is not None:
+            continue
+        info = by_group.get((row.get('kind'), row.get('layer', -1), row.get('device')))
+        if info and info[1]:
+            res_b = min(row['file_bytes'], info[0])
+            row['ram_bytes'] = res_b
+            row['file_bytes'] = max(0, row['file_bytes'] - res_b)
+            row['file_scope'] = 'mapped-pages-not-resident-in-this-process'
+
+
+def attach(process, text, reports,resident=None):
+    snapshot = latest(text)
+    rows = snapshot['rows'] if snapshot else tensor_rows(reports,resident)
+    rows = [dict(row) for row in rows]
+    # Merge non-overlapping reports (draft KV/compute, head weights, and OS-resident mmap bytes)
+    # into ILLAMA_PLACEMENT snapshots so they are not misclassified as engine overhead.
+    if snapshot and reports:
+        _merge_snapshot_reports(rows, snapshot, reports, resident)
     rows.extend(component_rows(process,rows))
     # Account for reserved expert GPU cache pool capacity that is not yet filled.
     cache_pool_gpu = 0

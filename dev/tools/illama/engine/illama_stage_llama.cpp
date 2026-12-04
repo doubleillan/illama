@@ -45,6 +45,146 @@
 #include <string>
 #include <thread>
 
+#ifdef ILLAMA_MOE_EXT
+static void emit_llama_tier_placement(
+        llama_context * ctx,
+        const llama_model * model,
+        illama::moe::IllamaMoeTier & tier,
+        const std::string & path,
+        const std::string & engram_file,
+        int64_t l_begin,
+        int64_t l_end,
+        const std::string & dev_label,
+        bool cpu_only,
+        const char * engine_name) noexcept {
+    if (!ctx || !model) return;
+    try {
+        std::vector<illama::placement::Row> rows;
+        const int trunk = (int) model->hparams.n_layer();
+        struct GroupKey {
+            std::string kind, device;
+            int layer;
+            bool operator<(const GroupKey & o) const {
+                return std::tie(kind, layer, device) < std::tie(o.kind, o.layer, o.device);
+            }
+        };
+        std::map<GroupKey, illama::placement::Row> groups;
+        std::set<std::tuple<const void *, const void *, size_t>> seen_tensors;
+        for (const auto & entry : model->tensors_by_name) {
+            const auto * tensor = entry.second;
+            auto * buffer = tensor->buffer ? tensor->buffer : (tensor->view_src ? tensor->view_src->buffer : nullptr);
+            if (!buffer || !tensor->data) continue;
+            const auto key = std::make_tuple((const void *) buffer, (const void *) tensor->data, ggml_nbytes(tensor));
+            if (!seen_tensors.insert(key).second) continue;
+            const auto & name = entry.first;
+            if (name.find("_exps.") != std::string::npos) continue;
+            const bool engram = name.find("per_layer_token_embd") != std::string::npos ||
+                                name.find("token_embd_per_layer") != std::string::npos ||
+                                name.find("engram") != std::string::npos;
+            int layer = -1;
+            if (name.rfind("blk.", 0) == 0) std::sscanf(name.c_str(), "blk.%d.", &layer);
+            std::string kind = engram ? "engram" : (layer >= trunk ? "mtp" : (layer >= 0 ? "layers" : "common"));
+            std::string dev = ggml_backend_buffer_name(buffer) ? ggml_backend_buffer_name(buffer) : "unknown";
+            const bool is_host_buf = ggml_backend_buffer_is_host(buffer);
+            const bool is_mapped = dev.find("Mapped") != std::string::npos;
+            auto & row = groups[{kind, dev, layer}];
+            if (row.kind != kind || row.device != dev || row.layer != layer) {
+                row.kind = kind;
+                row.part = "weights";
+                row.layer = layer;
+                row.device = dev;
+                row.path = (engram && !engram_file.empty()) ? engram_file : path;
+                row.gpu = 0;
+                row.ram = 0;
+                row.file = 0;
+            }
+            const int64_t nb = (int64_t) ggml_nbytes(tensor);
+            if (!is_host_buf) {
+                row.gpu += nb;
+            } else if (is_mapped || engram) {
+                // Lazy CPU_Mapped tables (Engram/PLE, mmap'd token_embd) are backed on SSD, not pre-resident in RAM.
+                row.file += nb;
+            } else {
+                row.ram += nb;
+            }
+        }
+        for (auto & kv : groups) rows.push_back(std::move(kv.second));
+        auto * memory = llama_get_memory(ctx);
+        const auto kv_map = memory ? memory->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
+        for (const auto & entry : llama_get_memory_breakdown(ctx)) {
+            const auto buft = entry.first;
+            const auto & sizes = entry.second;
+            const auto found = kv_map.find(buft);
+            const size_t kv_bytes = found == kv_map.end() ? 0 : found->second;
+            const char * dev = ggml_backend_buft_name(buft);
+            const bool host = ggml_backend_buft_is_host(buft);
+            if (kv_bytes > 0) {
+                illama::placement::Row r;
+                r.kind = "kv"; r.part = "K/V·순환 상태 버퍼"; r.layer = -1;
+                r.device = dev ? dev : "unknown";
+                r.gpu = host ? 0 : (int64_t) kv_bytes;
+                r.ram = host ? (int64_t) kv_bytes : 0;
+                r.file = 0;
+                rows.push_back(std::move(r));
+            }
+            if (sizes.compute > 0) {
+                illama::placement::Row r;
+                r.kind = "state"; r.part = "작업 공간"; r.layer = -1;
+                r.device = dev ? dev : "unknown";
+                r.gpu = host ? 0 : (int64_t) sizes.compute;
+                r.ram = host ? (int64_t) sizes.compute : 0;
+                r.file = 0;
+                rows.push_back(std::move(r));
+            }
+        }
+        const auto & geom = tier.geom();
+        const int64_t lo_clamped = std::max<int64_t>(0, l_begin);
+        const int64_t hi_clamped = std::min<int64_t>(geom.n_layers, l_end);
+        int64_t filled_gpu_experts = 0;
+        for (int64_t l = lo_clamped; l < hi_clamped; ++l) {
+            if (!geom.routed(l)) continue;
+            illama::placement::Row row;
+            row.kind = "layers";
+            row.part = "experts";
+            row.layer = (int) l;
+            row.path = path;
+            row.device = dev_label;
+            row.gpu = 0; row.ram = 0; row.file = 0;
+            for (int64_t e = 0; e < geom.n_experts; ++e) {
+                const int64_t bytes = tier.expert_bytes(l, e);
+                const bool gpu = tier.resident(l, e) || tier.in_remote(l, e);
+                const bool ram = tier.in_arena(l, e) && !tier.in_remote(l, e);
+                if (gpu) { row.gpu += bytes; row.gpu_experts.push_back((int) e); }
+                if (ram) { row.ram += bytes; row.ram_experts.push_back((int) e); }
+                if (!gpu && !ram) { row.file += bytes; row.file_experts.push_back((int) e); }
+            }
+            filled_gpu_experts += row.gpu;
+            row.recent_freq = tier.recent_frequency(l);
+            rows.push_back(std::move(row));
+        }
+        if (!cpu_only) {
+            const int64_t mapped_gpu = (int64_t) tier.cache_mapped_bytes();
+            if (mapped_gpu > filled_gpu_experts) {
+                illama::placement::Row row;
+                row.kind = "layers"; row.part = "expert_cache_free"; row.layer = -1;
+                row.device = dev_label;
+                row.gpu = mapped_gpu - filled_gpu_experts; row.ram = 0; row.file = 0;
+                rows.push_back(std::move(row));
+            }
+            const int64_t tier_ws = (int64_t) tier.gpu_workspace_bytes();
+            if (tier_ws > 0) {
+                illama::placement::Row row;
+                row.kind = "state"; row.part = "MoE staging/workspace"; row.layer = -1;
+                row.device = dev_label;
+                row.gpu = tier_ws; row.ram = 0; row.file = 0;
+                rows.push_back(std::move(row));
+            }
+        }
+        illama::placement::emit(rows, engine_name);
+    } catch (...) {}
+}
+#endif
+
 namespace illama::stage {
 namespace {
 namespace net = illama::net;
@@ -870,112 +1010,9 @@ private:
     void report_placement(bool force = false) noexcept {
         (void) force;
         if (!ctx_ || !model_ || !moe_tier_) return;
-        try {
-            std::vector<illama::placement::Row> rows;
-            // 1. Non-expert model tensors (dense weights, common embeddings/head, engram, mtp)
-            const int trunk = (int) model_->hparams.n_layer();
-            struct GroupKey {
-                std::string kind, device;
-                int layer;
-                bool operator<(const GroupKey & o) const {
-                    return std::tie(kind, layer, device) < std::tie(o.kind, o.layer, o.device);
-                }
-            };
-            std::map<GroupKey, illama::placement::Row> groups;
-            std::set<std::tuple<const void *, const void *, size_t>> seen_tensors;
-            for (const auto & entry : model_->tensors_by_name) {
-                const auto * tensor = entry.second;
-                auto * buffer = tensor->buffer ? tensor->buffer : (tensor->view_src ? tensor->view_src->buffer : nullptr);
-                if (!buffer || !tensor->data) continue;
-                const auto key = std::make_tuple((const void *) buffer, (const void *) tensor->data, ggml_nbytes(tensor));
-                if (!seen_tensors.insert(key).second) continue;
-                const auto & name = entry.first;
-                if (name.find("_exps.") != std::string::npos) continue;
-                const bool engram = name.find("per_layer_token_embd") != std::string::npos ||
-                                    name.find("token_embd_per_layer") != std::string::npos ||
-                                    name.find("engram") != std::string::npos;
-                int layer = -1;
-                if (name.rfind("blk.", 0) == 0) std::sscanf(name.c_str(), "blk.%d.", &layer);
-                std::string kind = engram ? "engram" : (layer >= trunk ? "mtp" : (layer >= 0 ? "layers" : "common"));
-                std::string dev = ggml_backend_buffer_name(buffer) ? ggml_backend_buffer_name(buffer) : "unknown";
-                const bool is_host_buf = ggml_backend_buffer_is_host(buffer);
-                const bool is_mapped = dev.find("Mapped") != std::string::npos;
-                auto & row = groups[{kind, dev, layer}];
-                if (row.kind != kind || row.device != dev || row.layer != layer) {
-                    row.kind = kind;
-                    row.part = "weights";
-                    row.layer = layer;
-                    row.device = dev;
-                    row.path = (engram && !engram_file_.empty()) ? engram_file_ : path_;
-                    row.gpu = 0;
-                    row.ram = 0;
-                    row.file = 0;
-                }
-                const int64_t nb = (int64_t) ggml_nbytes(tensor);
-                if (!is_host_buf) {
-                    row.gpu += nb;
-                } else if (is_mapped || engram) {
-                    // Lazy CPU_Mapped tables (Engram/PLE, mmap'd token_embd) are backed on SSD, not pre-resident in RAM.
-                    row.file += nb;
-                } else {
-                    row.ram += nb;
-                }
-            }
-            for (auto & kv : groups) rows.push_back(std::move(kv.second));
-            // 2. KV & compute allocations from llama_context
-            auto * memory = llama_get_memory(ctx_);
-            const auto kv_map = memory ? memory->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
-            const auto total_map = llama_get_memory_breakdown(ctx_);
-            for (const auto & entry : total_map) {
-                const auto buft = entry.first;
-                const auto & sizes = entry.second;
-                const auto found = kv_map.find(buft);
-                const size_t kv_bytes = found == kv_map.end() ? 0 : found->second;
-                const char * dev = ggml_backend_buft_name(buft);
-                const bool host = ggml_backend_buft_is_host(buft);
-                if (kv_bytes > 0) {
-                    illama::placement::Row r;
-                    r.kind = "kv"; r.part = "K/V·순환 상태 버퍼"; r.layer = -1;
-                    r.device = dev ? dev : "unknown";
-                    r.gpu = host ? 0 : (int64_t) kv_bytes;
-                    r.ram = host ? (int64_t) kv_bytes : 0;
-                    r.file = 0;
-                    rows.push_back(std::move(r));
-                }
-                if (sizes.compute > 0) {
-                    illama::placement::Row r;
-                    r.kind = "state"; r.part = "작업 공간"; r.layer = -1;
-                    r.device = dev ? dev : "unknown";
-                    r.gpu = host ? 0 : (int64_t) sizes.compute;
-                    r.ram = host ? (int64_t) sizes.compute : 0;
-                    r.file = 0;
-                    rows.push_back(std::move(r));
-                }
-            }
-            // 3. Per-layer routed experts from IllamaMoeTier (identical schema to moe_cluster_stage.hpp)
-            const auto & geom = moe_tier_->geom();
-            for (int64_t l = std::max<int64_t>(0, lo_); l < std::min<int64_t>(geom.n_layers, hi_); ++l) {
-                if (!geom.routed(l)) continue;
-                illama::placement::Row row;
-                row.kind = "layers";
-                row.part = "experts";
-                row.layer = (int) l;
-                row.path = path_;
-                row.device = (gpu_ == -1) ? "RAM" : ("GPU " + std::to_string(std::max(0, gpu_)));
-                row.gpu = 0; row.ram = 0; row.file = 0;
-                for (int64_t e = 0; e < geom.n_experts; ++e) {
-                    const int64_t bytes = moe_tier_->expert_bytes(l, e);
-                    const bool gpu = moe_tier_->resident(l, e) || moe_tier_->in_remote(l, e);
-                    const bool ram = moe_tier_->in_arena(l, e) && !moe_tier_->in_remote(l, e);
-                    if (gpu) { row.gpu += bytes; row.gpu_experts.push_back((int) e); }
-                    if (ram) { row.ram += bytes; row.ram_experts.push_back((int) e); }
-                    if (!gpu && !ram) { row.file += bytes; row.file_experts.push_back((int) e); }
-                }
-                row.recent_freq = moe_tier_->recent_frequency(l);
-                rows.push_back(std::move(row));
-            }
-            illama::placement::emit(rows, "llama-stage");
-        } catch (...) {}
+        const std::string dev_label = (gpu_ == -1) ? "RAM" : ("GPU " + std::to_string(std::max(0, gpu_)));
+        emit_llama_tier_placement(ctx_, model_, *moe_tier_, path_, engram_file_, lo_, hi_,
+                                  dev_label, moe_tier_->config().cpu_only, "llama-stage");
     }
 
     static bool moe_ext_dispatch(int32_t il, int32_t n_tokens, const float * x, const int32_t * ids,
@@ -1719,95 +1756,11 @@ struct ServeMoeTier {
 
     void report_placement() noexcept {
         if (!ctx || !model || !tier) return;
-        try {
-            std::vector<illama::placement::Row> rows;
-            const int trunk = (int) model->hparams.n_layer();
-            struct GroupKey {
-                std::string kind, device;
-                int layer;
-                bool operator<(const GroupKey & o) const {
-                    return std::tie(kind, layer, device) < std::tie(o.kind, o.layer, o.device);
-                }
-            };
-            struct GroupBytes { int64_t gpu = 0, ram = 0, file = 0; };
-            std::map<GroupKey, GroupBytes> grouped;
-            for (const auto & entry : model->tensors_by_name) {
-                const auto * tensor = entry.second;
-                auto * buf = tensor->buffer ? tensor->buffer : (tensor->view_src ? tensor->view_src->buffer : nullptr);
-                if (!buf || !tensor->data) continue;
-                const auto & name = entry.first;
-                if (name.find("_exps.") != std::string::npos) continue;
-                const bool engram = name.find("per_layer_token_embd") != std::string::npos ||
-                                    name.find("token_embd_per_layer") != std::string::npos ||
-                                    name.find("engram") != std::string::npos;
-                int layer = -1;
-                if (name.rfind("blk.", 0) == 0) std::sscanf(name.c_str(), "blk.%d.", &layer);
-                const std::string kind = engram ? "engram" : (layer >= trunk ? "mtp" : (layer >= 0 ? "layers" : "common"));
-                const char * dname = ggml_backend_buffer_name(buf);
-                const std::string dev_str = dname ? dname : "unknown";
-                const bool is_mapped = dev_str.find("Mapped") != std::string::npos;
-                auto & acc = grouped[{kind, dev_str, layer}];
-                const int64_t nb = (int64_t) ggml_nbytes(tensor);
-                if (!ggml_backend_buffer_is_host(buf)) acc.gpu += nb;
-                else if (is_mapped) acc.file += nb;
-                else acc.ram += nb;
-            }
-            for (const auto & [k, v] : grouped) {
-                illama::placement::Row r;
-                r.kind = k.kind; r.layer = k.layer; r.part = "weights";
-                r.path = path; r.device = k.device;
-                r.gpu = v.gpu; r.ram = v.ram; r.file = v.file;
-                rows.push_back(std::move(r));
-            }
-            auto * mem = llama_get_memory(ctx);
-            const auto kv_map = mem ? mem->memory_breakdown() : std::map<ggml_backend_buffer_type_t, size_t>{};
-            for (const auto & [buft, sizes] : llama_get_memory_breakdown(ctx)) {
-                const auto it = kv_map.find(buft);
-                const size_t kv_bytes = it == kv_map.end() ? 0 : it->second;
-                const char * dev = ggml_backend_buft_name(buft);
-                const bool host = ggml_backend_buft_is_host(buft);
-                if (kv_bytes > 0) {
-                    illama::placement::Row r;
-                    r.kind = "kv"; r.part = "K/V·순환 상태 버퍼"; r.layer = -1;
-                    r.device = dev ? dev : "unknown";
-                    r.gpu = host ? 0 : (int64_t) kv_bytes;
-                    r.ram = host ? (int64_t) kv_bytes : 0;
-                    r.file = 0;
-                    rows.push_back(std::move(r));
-                }
-                if (sizes.compute > 0) {
-                    illama::placement::Row r;
-                    r.kind = "state"; r.part = "작업 공간"; r.layer = -1;
-                    r.device = dev ? dev : "unknown";
-                    r.gpu = host ? 0 : (int64_t) sizes.compute;
-                    r.ram = host ? (int64_t) sizes.compute : 0;
-                    r.file = 0;
-                    rows.push_back(std::move(r));
-                }
-            }
-            const auto & g = tier->geom();
-            const std::string dev_label = tier->config().cpu_only ? "RAM" : ("GPU " + std::to_string(std::max(0, tier->config().cuda_device)));
-            const int64_t l_begin = std::max<int64_t>(0, layer_lo);
-            const int64_t l_end   = (layer_hi > 0) ? std::min<int64_t>(g.n_layers, layer_hi) : g.n_layers;
-            for (int64_t l = l_begin; l < l_end; ++l) {
-                if (!g.routed(l)) continue;
-                illama::placement::Row row;
-                row.kind = "layers"; row.part = "experts"; row.layer = (int) l;
-                row.path = path; row.device = dev_label;
-                row.gpu = 0; row.ram = 0; row.file = 0;
-                for (int64_t e = 0; e < g.n_experts; ++e) {
-                    const int64_t bytes = tier->expert_bytes(l, e);
-                    const bool gpu = tier->resident(l, e) || tier->in_remote(l, e);
-                    const bool ram = tier->in_arena(l, e) && !tier->in_remote(l, e);
-                    if (gpu) { row.gpu += bytes; row.gpu_experts.push_back((int) e); }
-                    if (ram) { row.ram += bytes; row.ram_experts.push_back((int) e); }
-                    if (!gpu && !ram) { row.file += bytes; row.file_experts.push_back((int) e); }
-                }
-                row.recent_freq = tier->recent_frequency(l);
-                rows.push_back(std::move(row));
-            }
-            illama::placement::emit(rows, "llama-serve");
-        } catch (...) {}
+        const std::string dev_label = tier->config().cpu_only ? "RAM" : ("GPU " + std::to_string(std::max(0, tier->config().cuda_device)));
+        const int64_t l_begin = std::max<int64_t>(0, layer_lo);
+        const int64_t l_end   = (layer_hi > 0) ? (int64_t) layer_hi : (int64_t) tier->geom().n_layers;
+        emit_llama_tier_placement(ctx, model, *tier, path, std::string(), l_begin, l_end,
+                                  dev_label, tier->config().cpu_only, "llama-serve");
     }
 };
 
