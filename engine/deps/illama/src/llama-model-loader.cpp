@@ -647,12 +647,12 @@ llama_model_loader::llama_model_loader(
                 }
 
                 // check idx
-                {
+                if (!external_table_split) {
                     const int kid = gguf_find_key(ctx_gguf.get(), kv_split_no.c_str());
-                    if (kid < 0 && !external_table_split) {
+                    if (kid < 0) {
                         throw std::runtime_error(format("missing key %s in GGUF split %s", kv_split_no.c_str(), fname_split));
                     }
-                    int idx_gguf = kid < 0 ? idx : gguf_get_val_u16(ctx_gguf.get(), kid);
+                    int idx_gguf = gguf_get_val_u16(ctx_gguf.get(), kid);
                     if (idx_gguf != idx) {
                         throw std::runtime_error(format("invalid split file idx: %d (file: %s), expected %d", idx_gguf, fname_split, idx));
                     }
