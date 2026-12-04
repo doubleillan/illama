@@ -760,8 +760,11 @@ llama_model_loader::llama_model_loader(
     if (load_mtp && mtp_file && mtp_file[0]) {
         if (arch_name != "qwen4exp") throw std::runtime_error("Flash Next MTP requires a qwen4exp target");
         const int kid = gguf_find_key(metadata, "qwen4exp.block_count");
-        const uint32_t trunk = kid < 0 ? 0 : gguf_get_val_u32(metadata, kid);
-        if (trunk != 48) throw std::runtime_error("Flash Next MTP requires 48 trunk layers");
+        const int nkid = gguf_find_key(metadata, "qwen4exp.nextn_predict_layers");
+        const uint32_t orig_blocks = kid < 0 ? 0 : gguf_get_val_u32(metadata, kid);
+        const uint32_t orig_nextn = (nkid >= 0 && gguf_get_kv_type(metadata, nkid) == GGUF_TYPE_UINT32) ? gguf_get_val_u32(metadata, nkid) : 0;
+        const uint32_t trunk = orig_blocks > orig_nextn ? (orig_blocks - orig_nextn) : 0;
+        if (trunk == 0) throw std::runtime_error("Qwen4 MTP requires valid trunk block_count");
         ggml_context * extra = nullptr;
         gguf_init_params ep = {true, &extra};
         gguf_context_ptr mh {gguf_init_from_file(mtp_file, ep)};
@@ -773,13 +776,27 @@ llama_model_loader::llama_model_loader(
         const bool standard = architecture == "qwen4exp";
         if (!standard && architecture != "qwen4exp-mtp-overlay")
             throw std::runtime_error("distributed MTP attachment format mismatch");
+        if (!standard && trunk != 48)
+            throw std::runtime_error("Flash Next MTP overlay requires 48 trunk layers");
         if (standard) {
             const int blocks = gguf_find_key(mh.get(), "qwen4exp.block_count");
             const int nextn = gguf_find_key(mh.get(), "qwen4exp.nextn_predict_layers");
             if (blocks < 0 || nextn < 0 || gguf_get_kv_type(mh.get(), blocks) != GGUF_TYPE_UINT32 ||
                 gguf_get_kv_type(mh.get(), nextn) != GGUF_TYPE_UINT32 ||
                 gguf_get_val_u32(mh.get(), blocks) != trunk + 1 || gguf_get_val_u32(mh.get(), nextn) != 1) {
-                throw std::runtime_error("Flash Next module must contain the single NextN block after the target trunk");
+                throw std::runtime_error("Qwen4 MTP module must contain the single NextN block after the target trunk");
+            }
+        }
+        const std::string blk_prefix = "blk." + std::to_string(trunk) + ".";
+        if (orig_nextn > 0) {
+            for (auto it = weights_map.begin(); it != weights_map.end(); ) {
+                if (it->first.rfind(blk_prefix, 0) == 0) {
+                    n_elements -= ggml_nelements(it->second.tensor);
+                    n_bytes    -= ggml_nbytes(it->second.tensor);
+                    it = weights_map.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         const uint16_t file_id = (uint16_t) files.size();
@@ -791,16 +808,16 @@ llama_model_loader::llama_model_loader(
                 if (name == "token_embd.weight" || name == "output.weight") {
                     const auto found = weights_map.find(name);
                     if (found == weights_map.end() || !ggml_are_same_shape(cur, found->second.tensor)) {
-                        throw std::runtime_error("Flash Next target and MTP vocabulary dimensions differ: " + name);
+                        throw std::runtime_error("Qwen4 target and MTP vocabulary dimensions differ: " + name);
                     }
                     continue;
                 }
                 // MTP-only exports can store their own HC mixer under global output names.
-                if (name == "output_hc_norm.weight") name = "blk.48.nextn.hc_head_norm.weight";
-                else if (name == "output_hc_down.weight") name = "blk.48.nextn.hc_head_down.weight";
-                else if (name == "output_hc_up.weight") name = "blk.48.nextn.hc_head_up.weight";
+                if (name == "output_hc_norm.weight") name = blk_prefix + "nextn.hc_head_norm.weight";
+                else if (name == "output_hc_down.weight") name = blk_prefix + "nextn.hc_head_down.weight";
+                else if (name == "output_hc_up.weight") name = blk_prefix + "nextn.hc_head_up.weight";
             }
-            if (name.rfind("blk.48.", 0) != 0 || weights_map.count(name))
+            if (name.rfind(blk_prefix, 0) != 0 || weights_map.count(name))
                 throw std::runtime_error("invalid or duplicate distributed MTP tensor: " + name);
             // Resolve the source offset with its original name before assigning the graph's name.
             llama_tensor_weight weight(files.back().get(), file_id, mh.get(), cur);
@@ -808,14 +825,15 @@ llama_model_loader::llama_model_loader(
             weights_map.emplace(name, weight);
             n_elements += ggml_nelements(cur); n_bytes += ggml_nbytes(cur); ++added;
         }
-        if (added != 32) throw std::runtime_error("distributed MTP attachment tensor count mismatch");
+        if (added < 28 || added > 32) throw std::runtime_error("distributed MTP attachment tensor count mismatch");
         contexts.emplace_back(owner.release());
-        // NextN counts in block_count, while the distributed trunk remains 48.
-        // Extend only the two per-layer arrays that this architecture writes.
+        // NextN counts in block_count, while the distributed trunk remains `trunk`.
+        // Extend only the two per-layer arrays when the base trunk omitted NextN.
         for (const char * key : {"qwen4exp.attention.recurrent_layers", "qwen4exp.attention.compress_ratios"}) {
             const int id = gguf_find_key(metadata, key);
             if (id < 0) continue;
             const size_t n = gguf_get_arr_n(metadata, id);
+            if (orig_nextn > 0 && n == trunk + 1) continue;
             if (n != trunk) throw std::runtime_error(std::string("MTP per-layer array mismatch: ") + key);
             const auto type = gguf_get_arr_type(metadata, id);
             if (type == GGUF_TYPE_BOOL) {
@@ -838,7 +856,7 @@ llama_model_loader::llama_model_loader(
         if (!standard || (hnorm >= 0 && gguf_get_kv_type(mh.get(), hnorm) == GGUF_TYPE_BOOL && gguf_get_val_bool(mh.get(), hnorm))) {
             gguf_set_val_bool(metadata, "illama.mtp.hnorm_global", true);
         }
-        LLAMA_LOG_INFO("Flash Next distributed MTP: %s (%zu tensors, block 48, shared target embeddings/output)\n", mtp_file, added);
+        LLAMA_LOG_INFO("Qwen4 distributed MTP: %s (%zu tensors, block %u, shared target embeddings/output)\n", mtp_file, added, trunk);
     }
     n_kv      = gguf_get_n_kv(metadata);
     n_tensors = weights_map.size();
