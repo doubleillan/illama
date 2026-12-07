@@ -21,7 +21,7 @@ class UnsupportedResponseFormat(ValueError):
     code = 'unsupported_response_format'
 
 
-def validate_response_format(body, model=None):
+def validate_response_format(body, model=None, *, grammar_enabled=None):
     """Check native format support before loading weights or sending SSE headers."""
     fmt = body.get('response_format')
     if fmt is None:
@@ -29,7 +29,9 @@ def validate_response_format(body, model=None):
     if not isinstance(fmt, dict) or fmt.get('type') not in ('text', 'json_object', 'json_schema'):
         raise ValueError('response_format must specify text, json_object, or json_schema.')
     if fmt['type'] != 'text':
-        if model != app_api.PROMPT_JSON_MODEL:
+        if grammar_enabled is None:
+            grammar_enabled = os.environ.get('ILLAMA_NATIVE_JSON_GRAMMAR', '1') != '0'
+        if not grammar_enabled and model != app_api.PROMPT_JSON_MODEL:
             raise UnsupportedResponseFormat('This native backend does not support JSON or JSON Schema output constraints. Use response_format type text or a backend that supports structured output.')
         return fmt, app_api.response_schema(fmt)
 
@@ -48,8 +50,9 @@ def native_arguments(cfg,options):
     if options.get('vram-margin') is True:
         flag('--vram-reserve-mib', round(options.get('vram-margin-gib', 1.0) * 1024))
     if options.get('mtp-module') == 'none':
-        while '--mtp' in args:
-            index=args.index('--mtp');del args[index:index+2]
+        for flag_name in ('--mtp', '--dflash'):
+            while flag_name in args:
+                index=args.index(flag_name);del args[index:index+2]
     if 'batch-auto' in options or 'batch' in options:flag('--prefill','auto' if options.get('batch-auto') else options.get('batch',512))
     if cfg.get("vision") and "--vision" not in args:args.append("--vision")
     return args
@@ -85,9 +88,10 @@ class NativeSession:
         self.data.mkdir(parents=True,exist_ok=True);self.log_path=self.data/'illama-native.log'
         self.tokenizer,self.template=(tokenizer_factory or self.load_tokenizer)(cfg)
         self.log=self.log_path.open('a',encoding='utf-8');env=dict(os.environ)
+        env['ILLAMA_ACTIVITY_SHM']='1'
         env.update({str(k):str(v) for k,v in cfg.get('env',{}).items()})
         env=inference_policy.kernel_environment(options,env)
-        self.grammar_enabled = env.get('ILLAMA_NATIVE_JSON_GRAMMAR') == '1'
+        self.grammar_enabled = env.get('ILLAMA_NATIVE_JSON_GRAMMAR', '1') != '0'
         self.token_mask_version = 0
         self.grammar_vocab = None
         if cfg.get('lib_dirs'):env['PATH']=os.pathsep.join(cfg['lib_dirs'])+os.pathsep+env.get('PATH','')
@@ -150,7 +154,60 @@ class NativeSession:
 
     @staticmethod
     def load_tokenizer(cfg):
-        folder=Path(cfg['tokenizer']);vocab=json.loads((folder/'vocab.json').read_text(encoding='utf-8'))
+        tok_path = Path(cfg['tokenizer'])
+        if tok_path.is_file() and tok_path.suffix.lower() == '.gguf':
+            import struct
+            def _read_gguf_tokenizer(path):
+                sizes = {0:1,1:1,2:2,3:2,4:4,5:4,6:4,7:1,10:8,11:8,12:8}
+                fmts  = {0:'<B',1:'<b',2:'<H',3:'<h',4:'<I',5:'<i',6:'<f',7:'<?',10:'<Q',11:'<q',12:'<d'}
+                want = {'tokenizer.ggml.tokens','tokenizer.ggml.merges','tokenizer.ggml.token_type',
+                        'tokenizer.ggml.pre','tokenizer.chat_template','tokenizer.ggml.eos_token_id',
+                        'tokenizer.ggml.bos_token_id','tokenizer.ggml.padding_token_id'}
+                out = {}
+                with open(path, 'rb') as f:
+                    if f.read(4) != b'GGUF': raise ValueError('Not a GGUF file: ' + str(path))
+                    _ver, _nt, n_kv = struct.unpack('<IQQ', f.read(20))
+                    def rstr():
+                        n = struct.unpack('<Q', f.read(8))[0]
+                        return f.read(n).decode('utf-8', 'replace')
+                    def rval(vt, keep):
+                        if vt == 8:
+                            n = struct.unpack('<Q', f.read(8))[0]
+                            return f.read(n).decode('utf-8', 'replace') if keep else f.seek(n, 1)
+                        if vt == 9:
+                            at, al = struct.unpack('<IQ', f.read(12))
+                            if not keep:
+                                if at == 8:
+                                    for _ in range(al): f.seek(struct.unpack('<Q', f.read(8))[0], 1)
+                                else:
+                                    f.seek(sizes[at] * al, 1)
+                                return None
+                            if at == 8:
+                                return [rstr() for _ in range(al)]
+                            return list(struct.unpack('<' + fmts[at][1] * al, f.read(sizes[at] * al)))
+                        raw = f.read(sizes[vt])
+                        return struct.unpack(fmts[vt], raw)[0] if keep else None
+                    for _ in range(n_kv):
+                        key = rstr()
+                        vt = struct.unpack('<I', f.read(4))[0]
+                        keep = key in want
+                        val = rval(vt, keep)
+                        if keep: out[key] = val
+                        if len(out) == len(want): break
+                return out
+            meta = _read_gguf_tokenizer(tok_path)
+            tokens = meta.get('tokenizer.ggml.tokens') or []
+            merges = meta.get('tokenizer.ggml.merges') or []
+            ttypes = meta.get('tokenizer.ggml.token_type') or ([1] * len(tokens))
+            pre = meta.get('tokenizer.ggml.pre') or 'qwen35'
+            if pre not in ('qwen35', 'joyai-llm'): pre = 'qwen35'
+            tok = Tokenizer(tokens, merges, ttypes, pre=pre)
+            import re
+            tmpl_str = re.sub(r'\{%-?\s*(?:end)?generation\s*-?%\}', '', meta.get('tokenizer.chat_template') or '')
+            tmpl_cache = Path(tempfile.gettempdir()) / f'illama-tmpl-{tok_path.stem}.jinja'
+            tmpl_cache.write_text(tmpl_str, encoding='utf-8')
+            return tok, frontend.ChatTemplate(tmpl_cache)
+        folder=tok_path;vocab=json.loads((folder/'vocab.json').read_text(encoding='utf-8'))
         tokens=[None]*len(vocab)
         for text,index in vocab.items():tokens[index]=text
         metadata=json.loads((folder/'tokenizer.json').read_text(encoding='utf-8')) if (folder/'tokenizer.json').is_file() else {}
@@ -203,7 +260,15 @@ class NativeSession:
         self.write(prefix + ','.join(map(str,ids)))
 
     def write(self,text):
-        with self.write_guard:self.proc.stdin.write(text+'\n');self.proc.stdin.flush()
+        with self.write_guard:
+            if self.proc.poll() is not None:
+                self.close()
+                raise RuntimeError('illama native engine exited: ' + self.tail())
+            try:
+                self.proc.stdin.write(text+'\n');self.proc.stdin.flush()
+            except OSError as exc:
+                self.close()
+                raise RuntimeError(f'illama native engine pipe error ({exc}): ' + self.tail()) from exc
 
     def close(self):
         if self.closed:return
@@ -287,13 +352,13 @@ class NativeSession:
         return ids,kwargs,images,tools
 
     def count_tokens(self,body):
-        validate_response_format(body, self.cfg.get('model_name'))
+        validate_response_format(body, self.cfg.get('model_name'), grammar_enabled=getattr(self, 'grammar_enabled', True))
         ids,_,images,_=self.encode_request(body)
         if images:raise ValueError('Image token counting requires encoder execution and is not supported.')
         return len(ids)
 
     def generate(self,body,timeout):
-        output_format = validate_response_format(body, getattr(self, 'cfg', {}).get('model_name'))
+        output_format = validate_response_format(body, getattr(self, 'cfg', {}).get('model_name'), grammar_enabled=getattr(self, 'grammar_enabled', True))
         if output_format and getattr(self, 'grammar_enabled', False):
             from native_grammar import GrammarError, compile_schema
             if getattr(self, 'token_mask_version', 0) != 2:

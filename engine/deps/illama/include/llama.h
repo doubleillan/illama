@@ -632,6 +632,17 @@ extern "C" {
     LLAMA_API int32_t llama_model_n_embd_out   (const struct llama_model * model);
     LLAMA_API int32_t llama_model_n_layer      (const struct llama_model * model);
     LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
+    LLAMA_API int32_t llama_model_dflash_target_layers(const struct llama_model * model, int32_t * out, int32_t max_n);
+    LLAMA_API int32_t llama_model_dflash_block_size   (const struct llama_model * model);
+    LLAMA_API bool    llama_model_set_external_tok_embd_output(
+            struct llama_model * model,
+            int                  cuda_dev,
+            const void *         tok_embd_dev,
+            int                  tok_embd_type,
+            size_t               tok_embd_bytes,
+            const void *         output_dev,
+            int                  output_type,
+            size_t               output_bytes);
     // illama stage: the repeating layers this model holds, [*lo, *hi) (all of them unless layer_lo/layer_hi were set)
     LLAMA_API void    llama_model_layer_range  (const struct llama_model * model, int32_t * lo, int32_t * hi);
     // illama stage: bytes per token of the hidden rows crossing a stage boundary (known once a context exists, 0 before)
@@ -648,6 +659,18 @@ extern "C" {
             void          * user_data);
     LLAMA_API bool    llama_model_has_mixed_experts(const struct llama_model * model);
     LLAMA_API void    llama_model_set_moe_ext(struct llama_model * model, llama_moe_ext_fn fn, void * user_data);
+    typedef bool (*llama_moe_ext_cuda_fn)(
+            int32_t         il,
+            int32_t         n_tokens,
+            const float   * dev_x,
+            const int32_t * dev_ids,
+            const float   * dev_weights,
+            float         * dev_out,
+            void          * cuda_stream,
+            void          * user_data);
+    typedef bool (*llama_moe_ext_cuda_graph_ok_fn)(int32_t il, int32_t n_tokens, void * user_data);
+    LLAMA_API void    llama_model_set_moe_ext_cuda(struct llama_model * model, llama_moe_ext_cuda_fn fn,
+                                                   llama_moe_ext_cuda_graph_ok_fn graph_ok_fn, void * user_data);
     // illama stage: write a GGUF holding only what layers [lo, hi) need (with `inputs`, the input layer too), the
     // other tensors' names, types and shapes as metadata (illama.stage.*).  Loading it takes that range unless one
     // is given; a range it does not cover fails with the missing tensor's name.
@@ -1229,12 +1252,21 @@ extern "C" {
         bool   (*seed_and_report)(void * handle, struct llama_context * ctx, const char * model_path, char * err_buf, size_t err_cap);
         bool   (*move_experts)   (void * handle, int32_t layer, const int32_t * experts, size_t n_experts, int32_t target_tier, char * err_buf, size_t err_cap);
         void   (*set_lru_policy) (void * handle, int32_t win, int32_t min_miss, bool cpu_first);
+        bool   (*activity_snapshot)(void * handle, void (*emit)(const char * data, size_t len, void * user), void * user);
         void   (*detach)         (void * handle);
     };
     LLAMA_API void llama_set_serve_moe_hooks(const struct llama_serve_moe_hooks * hooks);
     LLAMA_API const struct llama_serve_moe_hooks * llama_get_serve_moe_hooks(void);
     LLAMA_API void   llama_set_serve_moe_handle(void * handle);
     LLAMA_API void * llama_get_serve_moe_handle(void);
+    // Live in-place migration of non-expert/common/engram/draft tensors between VRAM and RAM without model reload.
+    LLAMA_API int32_t llama_move_component_tensors(
+            struct llama_context * ctx,
+            const char           * component,
+            int32_t                layer,
+            int32_t                target_gpu,
+            char                 * err_buf,
+            size_t                 err_cap);
     // The rows callback may defer verification KV until its consumer calls sync.
     LLAMA_API bool llama_stage_rows_is_verification(void);
     LLAMA_API void llama_stage_defer_kv(void);

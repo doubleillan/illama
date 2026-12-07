@@ -503,65 +503,299 @@ if (document.getElementById('sendStopBtn')) {
     return Number.isInteger(n)&&n>=0&&n<=1000?n:0;
   };
 
+  const METRIC_KV_RE = /^(모델 적재|최근 호출 프리필|프리필|디코드|생성 중|생성|추론 중 입력|입력|최근 호출 합계|총)\s+(.+)$/;
+
+  function renderMetricsSummary(summary, text) {
+    if (summary.dataset.lastText === text) return;
+    summary.dataset.lastText = text;
+    const frag = document.createDocumentFragment();
+    const parts = text.split(' · ').filter(Boolean);
+    parts.forEach((part, i) => {
+      if (i > 0) {
+        const sep = document.createElement('span');
+        sep.className = 'metrics-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '·';
+        frag.appendChild(sep);
+      }
+      const item = document.createElement('span');
+      item.className = 'metrics-item';
+      const match = METRIC_KV_RE.exec(part);
+      if (match) {
+        const k = document.createElement('span');
+        k.className = 'metrics-k';
+        k.textContent = match[1];
+        const v = document.createElement('span');
+        v.className = 'metrics-v' + (match[1] === '디코드' && match[2] !== '미측정' ? ' is-accent' : '');
+        v.textContent = match[2];
+        item.append(k, v);
+      } else {
+        const v = document.createElement('span');
+        v.className = 'metrics-v';
+        v.textContent = part;
+        item.appendChild(v);
+      }
+      frag.appendChild(item);
+    });
+    summary.replaceChildren(frag);
+  }
+
   window.renderDecodeMetrics = function(host,message,last) {
     const text=generationMetricsText(message);
     const local=(getCurrentMeta()?.model || '').startsWith('illama/');
-    if (!last || !local) { host.textContent=text; return; }
-    if (!host.querySelector('input')) {
-      const lead=document.createElement('span'), tail=document.createElement('span');
-      const input=document.createElement('input'), button=document.createElement('button');
-      input.type='number'; input.min='0'; input.max='1000'; input.step='1';
-      input.placeholder='무제한'; input.style.width='5em';
-      input.title='디코드 TPS 상한 (0 또는 빈칸은 무제한)'; input.setAttribute('aria-label',input.title);
-      input.value=(message.tpsLimit ?? savedDecodeLimit()) || '';
-      button.type='button'; button.textContent='확인'; button.title='TPS 제한 적용';
-      async function apply() {
-        if (button.disabled) return;
-        if (!input.reportValidity()) return;
-        const limit=Number(input.value), chat=currentChatId, job=currentGenerationId;
-        button.disabled=true;
-        try {
-          if (isSending && job) {
-            const res=await fetch('/chat_tps',{method:'POST',headers:{'Content-Type':'application/json'},
-              body:JSON.stringify({chat_id:chat,generation_id:job,limit})});
-            const data=await res.json();
-            if (!res.ok) throw new Error(data.error || 'TPS 제한 적용 실패');
-          }
-          safeLocalStorageSet('illama-decode-limit',String(limit));
-          if (chat===currentChatId) setStatus(limit?'디코드 제한 '+limit+' tok/s 적용':'디코드 제한 해제');
-        } catch(e) { if (chat===currentChatId) setStatus(e.message); }
-        finally { button.disabled=false; }
-      }
-      input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();void apply();}};
-      button.onclick=apply;
-      const pause=document.createElement('button');
-      pause.type='button'; pause.dataset.decodePause='';
-      pause.onclick=async()=>{
-        if (pause.disabled) return;
-        const chat=currentChatId, job=currentGenerationId, paused=pause.getAttribute('aria-pressed')!=='true';
-        pause.disabled=true;
-        try {
-          const res=await fetch('/chat_pause',{method:'POST',headers:{'Content-Type':'application/json'},
-            body:JSON.stringify({chat_id:chat,generation_id:job,paused})});
-          const data=await res.json();
-          if (!res.ok) throw new Error(data.error || '디코드 제어 실패');
-          if (job===currentGenerationId && chat===currentChatId) {
-            pause.setAttribute('aria-pressed',String(data.paused));
-            pause.textContent=data.paused?'재개':'일시정지';
-            setStatus(data.paused?'디코드 일시정지':'디코드 재개');
-          }
-        } catch(e) { if(chat===currentChatId) setStatus(e.message); }
-        finally { pause.disabled=false; }
-      };
-      host.replaceChildren(lead,input,button,pause,tail);
+    const m = message.generation_metrics || {};
+    const hasDraft = Number.isInteger(m.draft_n) && m.draft_n > 0 && Number.isInteger(m.draft_n_accepted);
+    const showCtrl = Boolean(last && local);
+
+    if (!host.querySelector('.metrics-main-row')) {
+      const mainRow=document.createElement('div'); mainRow.className='metrics-main-row';
+      const summary=document.createElement('div'); summary.className='metrics-summary';
+      mainRow.appendChild(summary);
+      const specRow=document.createElement('div'); specRow.className='metrics-spec-row'; specRow.hidden=true;
+      host.replaceChildren(specRow, mainRow);
     }
-    const pause=host.querySelector('[data-decode-pause]');
-    pause.hidden=message.generationState!=='running' || !(message.thinking || message.content || message.decodePaused);
-    pause.textContent=message.decodePaused?'재개':'일시정지';
-    pause.setAttribute('aria-pressed',String(!!message.decodePaused));
-    const match=/^(.*?디코드 [^·]+?)( · .*|$)/.exec(text);
-    host.firstElementChild.textContent=(match?match[1]:text)+' ';
-    host.lastElementChild.textContent=match?match[2]:'';
+
+    const mainRow = host.querySelector('.metrics-main-row');
+    const summary = mainRow.querySelector('.metrics-summary');
+    const specRow = host.querySelector('.metrics-spec-row');
+    renderMetricsSummary(summary, text);
+
+    function getExtraSlot() {
+      const msgEl = host.closest('.msg');
+      const actions = msgEl?.querySelector('.msg-actions');
+      if (!actions) return null;
+      let extra = actions.querySelector('.msg-actions-extra');
+      if (!extra) {
+        extra = document.createElement('div');
+        extra.className = 'msg-actions-extra';
+        actions.appendChild(extra);
+      }
+      return extra;
+    }
+
+    function ensureMounted(node, preferFirst) {
+      const extra = getExtraSlot();
+      const target = extra || mainRow;
+      if (node.parentElement !== target) {
+        if (preferFirst && target.firstChild) target.insertBefore(node, target.firstChild);
+        else target.appendChild(node);
+      }
+      if (!extra) {
+        queueMicrotask(() => {
+          const lateExtra = getExtraSlot();
+          if (lateExtra && node.isConnected && node.parentElement !== lateExtra) {
+            if (preferFirst && lateExtra.firstChild) lateExtra.insertBefore(node, lateExtra.firstChild);
+            else lateExtra.appendChild(node);
+          }
+        });
+      }
+    }
+
+    function cleanupExtraSlot() {
+      const msgEl = host.closest('.msg');
+      const extra = msgEl?.querySelector('.msg-actions-extra');
+      if (extra && !extra.childElementCount) extra.remove();
+    }
+
+    let ctrl = host._tpsCtrl || null;
+    if (showCtrl) {
+      const currentLimit = (message.tpsLimit ?? savedDecodeLimit()) || 0;
+      if (!ctrl) {
+        ctrl = document.createElement('span'); ctrl.className='metrics-tps-ctrl';
+        const pill = document.createElement('span'); pill.className='metrics-tps-pill';
+        const label = document.createElement('span'); label.className='metrics-tps-label'; label.textContent='TPS 상한';
+        const input=document.createElement('input'), button=document.createElement('button');
+        input.type='number'; input.min='0'; input.max='1000'; input.step='1';
+        input.placeholder='무제한';
+        input.title='디코드 TPS 상한 (0 또는 빈칸은 무제한)'; input.setAttribute('aria-label',input.title);
+        input.value=currentLimit || '';
+        button.type='button'; button.textContent='적용'; button.title='TPS 제한 적용';
+        async function apply() {
+          if (button.disabled) return;
+          if (!input.reportValidity()) return;
+          const limit=Number(input.value) || 0, chat=currentChatId, job=currentGenerationId;
+          button.disabled=true;
+          try {
+            if (isSending && job) {
+              const res=await fetch('/chat_tps',{method:'POST',headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({chat_id:chat,generation_id:job,limit})});
+              const data=await res.json();
+              if (!res.ok) throw new Error(data.error || 'TPS 제한 적용 실패');
+            }
+            safeLocalStorageSet('illama-decode-limit',String(limit));
+            if (chat===currentChatId) setStatus(limit?'디코드 제한 '+limit+' tok/s 적용':'디코드 제한 해제');
+          } catch(e) { if (chat===currentChatId) setStatus(e.message); }
+          finally { button.disabled=false; }
+        }
+        input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();e.stopPropagation();void apply();}};
+        button.onclick=apply;
+        pill.append(label, input, button);
+        const pause=document.createElement('button');
+        pause.type='button'; pause.dataset.decodePause='';
+        pause.onclick=async()=>{
+          if (pause.disabled) return;
+          const chat=currentChatId, job=currentGenerationId, paused=pause.getAttribute('aria-pressed')!=='true';
+          pause.disabled=true;
+          try {
+            const res=await fetch('/chat_pause',{method:'POST',headers:{'Content-Type':'application/json'},
+              body:JSON.stringify({chat_id:chat,generation_id:job,paused})});
+            const data=await res.json();
+            if (!res.ok) throw new Error(data.error || '디코드 제어 실패');
+            if (job===currentGenerationId && chat===currentChatId) {
+              pause.setAttribute('aria-pressed',String(data.paused));
+              pause.textContent=data.paused?'재개':'일시정지';
+              setStatus(data.paused?'디코드 일시정지':'디코드 재개');
+            }
+          } catch(e) { if(chat===currentChatId) setStatus(e.message); }
+          finally { pause.disabled=false; }
+        };
+        ctrl.append(pill, pause);
+        host._tpsCtrl = ctrl;
+      }
+      ensureMounted(ctrl, true);
+      const pause=ctrl.querySelector('[data-decode-pause]');
+      pause.hidden=message.generationState!=='running' || !(message.thinking || message.content || message.decodePaused);
+      pause.textContent=message.decodePaused?'재개':'일시정지';
+      pause.setAttribute('aria-pressed',String(!!message.decodePaused));
+    } else if (ctrl) {
+      ctrl.remove();
+      host._tpsCtrl = null;
+    }
+
+    let specTrigger = host._specTrigger || null;
+    if (hasDraft) {
+      const pct = (m.draft_n_accepted * 100 / m.draft_n).toFixed(1);
+      if (!specTrigger) {
+        specTrigger = document.createElement('button');
+        specTrigger.type = 'button';
+        specTrigger.className = 'metrics-spec-trigger';
+        host._specTrigger = specTrigger;
+      }
+      ensureMounted(specTrigger, false);
+
+      const syncSpecView = () => {
+        const isOpen = specRow.dataset.specOpen === 'true';
+        specTrigger.setAttribute('aria-expanded', String(isOpen));
+        const meanText = Number.isFinite(m.draft_mean_len) ? ` · ${m.draft_mean_len.toFixed(2)}/스텝` : '';
+        specTrigger.replaceChildren();
+        const tLabel = document.createElement('span');
+        tLabel.className = 'metrics-spec-trigger-label';
+        tLabel.textContent = '추측 수락';
+        const tVal = document.createElement('span');
+        tVal.className = 'metrics-spec-trigger-val';
+        tVal.textContent = `${pct}%${meanText}`;
+        const tCaret = document.createElement('span');
+        tCaret.className = 'metrics-spec-trigger-caret';
+        tCaret.setAttribute('aria-hidden', 'true');
+        tCaret.textContent = isOpen ? '▴' : '▾';
+        specTrigger.append(tLabel, tVal, tCaret);
+        specTrigger.title = isOpen ? '추측 수락 상세 접기' : '추측 수락 상세 펼치기';
+
+        if (!isOpen) {
+          specRow.hidden = true;
+          return;
+        }
+
+        const posItems = Array.isArray(m.draft_acc_per_pos)
+          ? m.draft_acc_per_pos
+              .map((v, idx) => Number.isFinite(v) ? { pos: idx + 1, pct: Math.max(0, Math.min(100, Math.round(v * 100))) } : null)
+              .filter(Boolean)
+          : [];
+        let lastNonZero = -1;
+        for (let i = posItems.length - 1; i >= 0; i--) {
+          if (posItems[i].pct > 0) { lastNonZero = i; break; }
+        }
+        const trimStart = lastNonZero >= 0 ? lastNonZero + 1 : (posItems.length > 8 ? 0 : posItems.length);
+        const zeroTail = posItems.slice(trimStart);
+        const showZeros = specRow.dataset.showZeros === 'true';
+        const visibleItems = showZeros ? posItems : posItems.slice(0, trimStart);
+
+        specRow.hidden = false;
+        const head = document.createElement('div');
+        head.className = 'metrics-spec-head';
+
+        const stats = document.createElement('div');
+        stats.className = 'metrics-spec-stats';
+        const specLabel = document.createElement('span');
+        specLabel.className = 'metrics-k';
+        specLabel.textContent = '추측 수락';
+        const specPct = document.createElement('span');
+        specPct.className = 'metrics-spec-pct';
+        specPct.textContent = `${pct}%`;
+        const specCount = document.createElement('span');
+        specCount.className = 'metrics-spec-count';
+        specCount.textContent = `(${numberFormat.format(m.draft_n_accepted)}/${numberFormat.format(m.draft_n)})`;
+        stats.append(specLabel, specPct, specCount);
+
+        if (Number.isFinite(m.draft_mean_len)) {
+          const sep = document.createElement('span');
+          sep.className = 'metrics-sep';
+          sep.setAttribute('aria-hidden', 'true');
+          sep.textContent = '·';
+          const meanLabel = document.createElement('span');
+          meanLabel.className = 'metrics-k';
+          meanLabel.textContent = '평균';
+          const meanVal = document.createElement('span');
+          meanVal.className = 'metrics-v';
+          meanVal.textContent = `${m.draft_mean_len.toFixed(2)}토큰/스텝`;
+          stats.append(sep, meanLabel, meanVal);
+        }
+        head.appendChild(stats);
+
+        if (zeroTail.length > 0) {
+          const toggle = document.createElement('button');
+          toggle.type = 'button';
+          toggle.className = 'metrics-pos-toggle';
+          toggle.setAttribute('aria-expanded', String(showZeros));
+          const firstPos = zeroTail[0].pos;
+          const lastPos = zeroTail[zeroTail.length - 1].pos;
+          const rangeText = firstPos === lastPos ? `${firstPos}: 0%` : `${firstPos}~${lastPos}: 0%`;
+          toggle.textContent = showZeros ? '0% 접기 ▴' : `${rangeText} ▾`;
+          toggle.onclick = (e) => {
+            e.stopPropagation();
+            specRow.dataset.showZeros = showZeros ? 'false' : 'true';
+            syncSpecView();
+          };
+          head.appendChild(toggle);
+        }
+
+        const children = [head];
+        if (visibleItems.length > 0) {
+          const list = document.createElement('div');
+          list.className = 'metrics-pos-list';
+          visibleItems.forEach((item) => {
+            const chip = document.createElement('span');
+            chip.className = 'metrics-pos-chip' + (item.pct === 0 ? ' is-zero' : '');
+            chip.style.setProperty('--acc', `${item.pct}%`);
+            chip.title = `위치 ${item.pos}: 수락률 ${item.pct}%`;
+            const idxEl = document.createElement('span');
+            idxEl.className = 'metrics-pos-idx';
+            idxEl.textContent = `#${item.pos}`;
+            const pctEl = document.createElement('span');
+            pctEl.className = 'metrics-pos-pct';
+            pctEl.textContent = `${item.pct}%`;
+            chip.append(idxEl, pctEl);
+            list.appendChild(chip);
+          });
+          children.push(list);
+        }
+        specRow.replaceChildren(...children);
+      };
+      specTrigger.onclick = (e) => {
+        e.stopPropagation();
+        specRow.dataset.specOpen = specRow.dataset.specOpen === 'true' ? 'false' : 'true';
+        syncSpecView();
+      };
+      syncSpecView();
+    } else {
+      if (specTrigger) {
+        specTrigger.remove();
+        host._specTrigger = null;
+      }
+      specRow.hidden = true;
+      specRow.replaceChildren();
+    }
+    cleanupExtraSlot();
   };
 
   window.applyGenerationView = function applyGenerationView(generation) {

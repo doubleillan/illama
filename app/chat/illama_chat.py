@@ -373,11 +373,11 @@ HTML = r"""
 
     .message-metrics {
       margin-top: 10px;
-      padding-top: 7px;
+      padding-top: 10px;
       border-top: 1px solid var(--border);
       color: var(--muted);
-      font-size: 11px;
-      line-height: 1.5;
+      font-size: 11.5px;
+      line-height: 1.45;
       font-variant-numeric: tabular-nums;
       white-space: normal;
       overflow-wrap: anywhere;
@@ -2065,9 +2065,9 @@ function render(followLatest = true) {
     if (m.role === "assistant") {
       const metrics = document.createElement("div");
       metrics.className = "message-metrics";
-      window.renderDecodeMetrics(metrics,m,index===messages.length-1);
       metrics.title = "프리필은 입력 처리 속도, 디코드는 생성 속도입니다. 생성 수에는 사고 토큰이 포함됩니다. 완료 합계는 이번 요청의 입력과 생성을 더한 값입니다.";
       div.appendChild(metrics);
+      window.renderDecodeMetrics(metrics,m,index===messages.length-1);
     }
     chatEl.appendChild(div);
   });
@@ -2772,9 +2772,15 @@ function renderRunSettings(view) {
     coreSec.grid.append(row('프리필 방식', pm));
   }
   {
-    const curMt = own['moe-tier'] === 'vram' ? 'vram' : 'tier';
-    const mt = choice('moe-tier', ['tier', 'vram'], curMt);
-    for (const o of mt.options) o.textContent = o.value === 'tier' ? 'MoE (IllamaMoeTier 3티어 · VRAM·RAM·SSD)' : 'Dense (전체 VRAM 적재 · 초과 시 오프로드)';
+    const rawMt = own['moe-tier'];
+    const curMt = rawMt === 'vram' || rawMt === 'dense' ? 'dense' : (rawMt === 'tier' || rawMt === 'moe' ? 'moe' : 'auto');
+    const mt = choice('moe-tier', ['auto', 'moe', 'dense'], curMt);
+    const mtLabels = {
+      'auto': 'Auto (VRAM 용량 기준 자동 선택)',
+      'moe': 'MoE (IllamaMoeTier 3티어 · VRAM·RAM·SSD)',
+      'dense': 'Dense (전체 VRAM 적재 · 초과 시 오프로드)'
+    };
+    for (const o of mt.options) if (mtLabels[o.value]) o.textContent = mtLabels[o.value];
     coreSec.grid.append(row('가중치 관리 방식', mt));
   }
   if (!view.preset_settings?.distributed) coreSec.grid.append(numberControl('threads','CPU 스레드',1,view.dspark?1024:256));
@@ -2904,7 +2910,7 @@ function renderRunSettings(view) {
       const ctxWasDirty = chatCtxDirty;
       let result = {reload: false, reload_pending: false, module_error: null};
       if (formDirty) {
-        result = await runSettingsRequest({model:"illama/"+view.model,settings});
+        result = await runSettingsRequest({model:"illama/"+view.model,settings,defer_reload:true});
       }
       if(result.reload) {
         note.textContent="설정 적용 중 · 모델 재적재…";

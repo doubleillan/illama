@@ -305,6 +305,11 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+    /// DFlash / DFlash2 target-layer hidden-state capture (mean over HC streams at entry of each layer).
+    bool set_dflash_layers(const std::vector<int>& layers, std::string& err);
+    const float* dflash_features() const { return dflash_h_; }
+    int dflash_k() const { return (int) dflash_layers_.size(); }
+
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -358,6 +363,10 @@ private:
     std::vector<illama::kernels::SamplerParams> slot_sp_;
     bool sample_rows(int S, std::string& err);   ///< the sampled slots' rows of the last batch window
     int32_t* h_commitb_ = nullptr; int32_t* m_commitb_ = nullptr;   // per slot [1, 0, pos, -1 ..], stride 2 + max_t
+    std::vector<int> dflash_layers_;
+    float* dflash_d_ = nullptr;
+    float* dflash_h_ = nullptr;
+    size_t dflash_bytes_ = 0;
     int32_t* commitb_ = nullptr;
     float* tail_snap_b_ = nullptr;         ///< per (slot, QSA layer) indexer tail snapshot
     void* arena_b_ = nullptr;

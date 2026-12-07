@@ -63,6 +63,7 @@ struct llama_context {
     bool enable_expert_cache(size_t bytes, const char * rank_file = nullptr);
     std::vector<llama_moe_cache::placement> expert_placement_snapshot() const;
     bool move_experts(int32_t il, const std::vector<int32_t> & experts, int target_tier, std::string & err);
+    int32_t move_component_tensors(const char * component, int32_t layer, bool target_gpu, bool is_draft, std::string & err);
     void set_moe_lru_policy(int win, int min_miss);
 
     void synchronize();

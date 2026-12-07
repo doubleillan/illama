@@ -339,6 +339,54 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq + kbx;
     float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && !defined(GGML_USE_HIP)
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+        const int32_t iqs0 = iqs + 2*i;
+        const int32_t iqs1 = iqs0 + 1;
+        const int32_t is = iqs0 >> 1;
+        const uint32_t q0 = (uint32_t) get_int_b4(bq4->qs, iqs0);
+        const uint32_t q1 = (uint32_t) get_int_b4(bq4->qs, iqs1);
+        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+        const int32_t i8 = ((is & 1) << 2);
+        const uint32_t x0 = (uint32_t) get_int_b4(bq8->qs, i8 + 0);
+        const uint32_t x1 = (uint32_t) get_int_b4(bq8->qs, i8 + 1);
+        const uint32_t x2 = (uint32_t) get_int_b4(bq8->qs, i8 + 2);
+        const uint32_t x3 = (uint32_t) get_int_b4(bq8->qs, i8 + 3);
+
+        uint32_t w0b[4], w1b[4];
+        asm("{ .reg .b8 b0, b1, b2, b3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+            : "=r"(w0b[0]), "=r"(w0b[1]), "=r"(w0b[2]), "=r"(w0b[3]) : "r"(q0));
+        asm("{ .reg .b8 b0, b1, b2, b3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+            : "=r"(w1b[0]), "=r"(w1b[1]), "=r"(w1b[2]), "=r"(w1b[3]) : "r"(q1));
+
+        half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int sh = b * 8;
+            const half2 w0 = *reinterpret_cast<const half2 *>(&w0b[b]);
+            const half2 w1 = *reinterpret_cast<const half2 *>(&w1b[b]);
+            const half2 a0 = __halves2half2(__int2half_rn((int) (int8_t) (x0 >> sh)), __int2half_rn((int) (int8_t) (x2 >> sh)));
+            const half2 a1 = __halves2half2(__int2half_rn((int) (int8_t) (x1 >> sh)), __int2half_rn((int) (int8_t) (x3 >> sh)));
+            acc = __hfma2(w0, a0, acc);
+            acc = __hfma2(w1, a1, acc);
+        }
+        const float sub = __low2float(acc) + __high2float(acc);
+        // Hardware e2m1x2 decodes true un-doubled E2M1 values, so undo ggml_cuda_ue4m3_to_fp32's /2.
+        const float d = (ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * 2.0f) * __low2float(bq8->ds);
+        sum += d * sub;
+    }
+#else
 #pragma unroll
     for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
         const int32_t iqs0 = iqs + 2*i;
@@ -357,6 +405,7 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
         const float d = ggml_cuda_ue4m3_to_fp32(bq4->d[is]) * __low2float(bq8->ds);
         sum += d * float(sumi);
     }
+#endif
 
     return sum;
 }

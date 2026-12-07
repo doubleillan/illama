@@ -8,3 +8,12 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
 void ggml_cuda_op_dsv41_fake_quant(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_dsv41_hc_mixes(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_qsa_build_mask_supports(const ggml_tensor * op);
+bool ggml_cuda_qsa_build_mask_compute(ggml_tensor * dst, cudaStream_t stream);
+
+bool ggml_cuda_rms_norm_gated_supports(const ggml_tensor * op);
+bool ggml_cuda_rms_norm_gated_compute(ggml_tensor * dst, cudaStream_t stream);
+
+bool ggml_cuda_gdn_ba_supports(const ggml_tensor * op);
+bool ggml_cuda_gdn_ba_compute(ggml_tensor * dst, cudaStream_t stream);

@@ -807,6 +807,8 @@ struct llama_model {
     std::string engram_dirs;
     bool has_mixed_experts = false;
     llama_moe_ext_fn moe_ext_fn = nullptr;
+    llama_moe_ext_cuda_fn moe_ext_cuda_fn = nullptr;
+    llama_moe_ext_cuda_graph_ok_fn moe_ext_cuda_graph_ok_fn = nullptr;
     void * moe_ext_user_data = nullptr;
     struct moe_ext_layer_ctx {
         const llama_model * model = nullptr;
@@ -935,6 +937,8 @@ struct llama_model {
 
     std::string desc() const;
 
+    int32_t move_component_tensors(const char * component, int32_t layer, bool target_gpu, bool is_draft_model, std::string & err);
+
     llama_ftype ftype() const;
 
     size_t size() const; // file size
@@ -994,6 +998,10 @@ protected:
 
     struct impl;
     std::unique_ptr<impl> pimpl;
+    friend bool ::llama_model_set_external_tok_embd_output(
+            llama_model * model, int cuda_dev,
+            const void * tok_embd_dev, int tok_embd_type, size_t tok_embd_bytes,
+            const void * output_dev, int output_type, size_t output_bytes);
 };
 
 llama_model * llama_model_create(llm_arch arch, const llama_model_params & params);

@@ -76,6 +76,15 @@ void weighted_rows_sum(const float* parts, const float* w, int K, int64_t H, int
 /// One decode token's top-k mix on the card: out[i] = sum_k w[k] * parts[k * H + i] in double, k in order (== the
 /// tier's host loop bit for bit); w[k] == 0 skips row k.
 void decode_rows_sum(const float* parts, const float* w, int K, int64_t H, float* out, void* stream);
+/// Device-side grouped-launch metadata builder for 100% VRAM-resident MoE layers (zero CPU sync, CUDA Graph safe).
+void moe_fill_vram_meta(const uint64_t* layer_ptrs, const int32_t* d_ids, int nt, int K, int NX,
+                        unsigned long long* d_ptr, int32_t* d_start, int32_t* d_ng,
+                        int32_t* d_dst, int32_t* d_tok, void* stream, uint32_t* d_freq = nullptr);
+/// Blackwell-native FP16-direct NVFP4 MoE path (no q8_1 quantize, no int8->half, direct layer_ptrs+d_ids lookup).
+void native_expert_nvfp4_bw_f32(const NativeExpertLayout& L, const uint64_t* layer_ptrs,
+                                const int32_t* d_ids, int K, int NX, const float* dev_x,
+                                void* d_scratch, float* d_parts, void* stream, int nt = 1,
+                                uint32_t* d_freq = nullptr);
 
 /// A770 port (ILLAMA_PF_XMX=2): up to kXmxGroupMax experts' products in one XMX launch, the weights decoded from the
 /// quantized rows into local memory.  Expert i: Y_i[cnt[i]][N] = X_i . W_i^T (X FP16, Y FP32, rows back to back).

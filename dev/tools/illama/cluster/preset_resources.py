@@ -90,10 +90,10 @@ def resolve_engram(row, backend, fallback=()):
 
 def llama_row_args(row, head, path=None, moe_tier=None):
     args=['--gpu-layers','99','--gpu',str(row.get('gpu',0))] if row['memory']=='gpu' else ['--gpu','-1']
-    if moe_tier == 'vram':
+    if moe_tier in ('dense', 'vram'):
         enabled = False
         args += ['--expert-placement', 'off']
-    elif moe_tier == 'tier':
+    elif moe_tier in ('moe', 'tier'):
         enabled = True
         args += ['--expert-placement', 'on']
     else:

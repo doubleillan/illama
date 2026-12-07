@@ -136,6 +136,8 @@ struct server_routes {
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
     server_http_context::handler_t post_experts_move;
+    server_http_context::handler_t get_experts_activity;
+    server_http_context::handler_t post_tensors_move;
     server_http_context::handler_t post_infill;
     server_http_context::handler_t post_completions;
     server_http_context::handler_t post_completions_oai;

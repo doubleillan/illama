@@ -1,6 +1,8 @@
 // src/core/weights.cpp - the dense-weight loader.  See the header for the engine-vs-pack distinction.
 #include "illama/core/weights.hpp"
 
+#include "illama/artifact/gguf_reader.hpp"
+#include "illama/core/geometry.hpp"
 #include "illama/kernels/f16_bits.hpp"
 #include "illama/platform/memory.hpp"
 
@@ -511,6 +513,255 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
 const WeightRef* WeightTable::find(const std::string& name) const {
     const auto it = table_.find(name);
     return it == table_.end() ? nullptr : &it->second;
+}
+
+namespace {
+
+bool gguf_is_expert_or_ple_table(const std::string& name) {
+    if (name == "per_layer_token_embd.weight") return true;
+    if (name.find("_exps.") != std::string::npos) return true;
+    if (name.rfind("mtp.", 0) == 0 || name.rfind("nextn.", 0) == 0) return true;
+    return false;
+}
+
+struct GgufWeightEntry {
+    std::string name;
+    int shard_idx = 0;
+    uint32_t ggml_type = 0;
+    uint64_t src_off = 0;     // byte offset within shard
+    uint64_t src_bytes = 0;   // byte size of this slice in shard
+    int64_t ne0 = 0;
+    int64_t ne1 = 0;
+    WeightKind kind = WeightKind::Verbatim;
+    uint64_t dst_bytes = 0;
+    int code_bits = 0;
+    bool dequant_q8_to_bf16 = false;
+};
+
+void append_gguf_entry(std::vector<GgufWeightEntry>& out, const std::string& name, int shard_idx,
+                       uint32_t gtype, uint64_t off, int64_t ne0, int64_t ne1,
+                       const std::set<std::string>* skip) {
+    GgufWeightEntry e;
+    e.name = name;
+    e.shard_idx = shard_idx;
+    e.ggml_type = gtype;
+    e.src_off = off;
+    e.ne0 = ne0;
+    e.ne1 = ne1;
+    const int64_t rows = ne1 > 0 ? ne1 : 1;
+    const uint64_t elems = (uint64_t) ne0 * (uint64_t) rows;
+    const bool is_skipped = (skip != nullptr && skip->count(name) > 0);
+    if (gtype == 0) { // F32
+        e.kind = WeightKind::F32;
+        e.src_bytes = elems * 4;
+        e.dst_bytes = elems * 4;
+    } else if (gtype == 30) { // BF16
+        e.kind = WeightKind::Bf16InF32;
+        e.src_bytes = elems * 2;
+        e.dst_bytes = elems * 2;
+    } else if (gtype == 1) { // F16
+        e.kind = WeightKind::F16InF32;
+        e.src_bytes = elems * 2;
+        e.dst_bytes = elems * 2;
+    } else if (gtype == 8) { // Q8_0
+        e.src_bytes = (uint64_t) rows * (uint64_t) (ne0 / 32) * 34ull;
+        e.code_bits = 8;
+        if (is_skipped) {
+            e.kind = WeightKind::Verbatim;
+            e.dst_bytes = 0;
+        } else {
+            // Non-skipped Q8_0 (e.g. hc_* / output_hc_* when not served by NativeDense): widen to BF16 in arena
+            e.kind = WeightKind::Bf16InF32;
+            e.dst_bytes = elems * 2;
+            e.code_bits = 0;
+            e.dequant_q8_to_bf16 = true;
+        }
+    } else {
+        // Other quantized types: metadata-only entry (must be served by NativeDense / NativeHead / NativeEmbed)
+        e.kind = WeightKind::Verbatim;
+        e.code_bits = 4;
+        e.dst_bytes = 0;
+    }
+    out.push_back(std::move(e));
+}
+
+bool collect_gguf_entries(const std::vector<std::string>& shards, const std::set<std::string>* skip,
+                          const ModelGeometry* geom, std::vector<GgufWeightEntry>& out, std::string& err) {
+    out.clear();
+    if (shards.empty()) { err = "WeightTable::load_gguf: no GGUF shards provided"; return false; }
+    try {
+        for (int s = 0; s < (int) shards.size(); ++s) {
+            illama::GgufFile f(shards[(size_t) s]);
+            for (const auto& t : f.tensors()) {
+                if (gguf_is_expert_or_ple_table(t.name)) continue;
+                const int64_t ne0 = t.shape.size() > 0 ? (int64_t) t.shape[0] : 0;
+                const int64_t ne1 = t.shape.size() > 1 ? (int64_t) t.shape[1] : 0;
+                const uint64_t base_off = f.data_start() + t.offset;
+                const uint64_t row_bytes = (t.type == 0) ? (uint64_t) ne0 * 4ull
+                                         : (t.type == 1 || t.type == 30) ? (uint64_t) ne0 * 2ull
+                                         : (t.type == 8) ? (uint64_t) (ne0 / 32) * 34ull : 0ull;
+
+                // Split fused qwen4exp projections transparently into canonical unfused names
+                auto try_split = [&](const char* suffix, const char* name_a, const char* name_b, int64_t rows_a, int64_t rows_b) -> bool {
+                    const size_t slen = std::strlen(suffix);
+                    if (t.name.size() <= slen || t.name.compare(t.name.size() - slen, slen, suffix) != 0) return false;
+                    if (ne1 != rows_a + rows_b || row_bytes == 0) return false;
+                    const std::string prefix = t.name.substr(0, t.name.size() - slen);
+                    append_gguf_entry(out, prefix + name_a, s, t.type, base_off, ne0, rows_a, skip);
+                    append_gguf_entry(out, prefix + name_b, s, t.type, base_off + (uint64_t) rows_a * row_bytes, ne0, rows_b, skip);
+                    return true;
+                };
+                if (geom != nullptr) {
+                    if (try_split(".attn_qkv_gate.weight", ".attn_qkv.weight", ".attn_gate.weight",
+                                  geom->ssm_conv_channels, geom->ssm_value_dim)) continue;
+                    if (try_split(".ssm_beta_alpha.weight", ".ssm_beta.weight", ".ssm_alpha.weight",
+                                  geom->ssm_v_heads, geom->ssm_v_heads)) continue;
+                    if (try_split(".hc_attn_down_inject.weight", ".hc_attn_down.weight", ".hc_attn_inject.weight",
+                                  geom->hc_lr, geom->hc)) continue;
+                    if (try_split(".hc_ffn_down_inject.weight", ".hc_ffn_down.weight", ".hc_ffn_inject.weight",
+                                  geom->hc_lr, geom->hc)) continue;
+                }
+                // Handle 3D/1D tensors cleanly: collapse extra dims into ne1
+                int64_t flat_ne1 = ne1;
+                if (t.shape.size() > 2) {
+                    flat_ne1 = 1;
+                    for (size_t d = 1; d < t.shape.size(); ++d) flat_ne1 *= (int64_t) t.shape[d];
+                }
+                append_gguf_entry(out, t.name, s, t.type, base_off, ne0, flat_ne1, skip);
+            }
+        }
+    } catch (const std::exception& ex) {
+        err = std::string("WeightTable::load_gguf: ") + ex.what();
+        return false;
+    }
+    return true;
+}
+
+void dequant_q8_0_to_bf16(const uint8_t* src, uint16_t* dst, uint64_t n_blocks) {
+    for (uint64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t* blk = src + b * 34;
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, blk, 2);
+        const float d = illama::kernels::f32_from_f16(d_bits);
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
+        for (int i = 0; i < 32; ++i) {
+            const float v = d * (float) qs[i];
+            uint32_t u = 0;
+            std::memcpy(&u, &v, 4);
+            // Round-to-nearest-even f32 -> bf16
+            const uint32_t rounding = 0x7FFFu + ((u >> 16) & 1u);
+            dst[b * 32 + (uint64_t) i] = (uint16_t) ((u + rounding) >> 16);
+        }
+    }
+}
+
+}  // namespace
+
+bool WeightTable::pool_bytes_gguf(const std::vector<std::string>& shards, uint64_t& out, std::string& err,
+                                  const std::set<std::string>* skip, const ModelGeometry* geom) {
+    std::vector<GgufWeightEntry> entries;
+    if (!collect_gguf_entries(shards, skip, geom, entries, err)) return false;
+    uint64_t at = 0;
+    constexpr uint64_t kAlign = 64;
+    for (const auto& e : entries) {
+        if (skip && skip->count(e.name)) continue;
+        if (e.dst_bytes == 0) continue;
+        at += (e.dst_bytes + kAlign - 1) / kAlign * kAlign;
+    }
+    out = at;
+    return true;
+}
+
+bool WeightTable::load_gguf(const std::vector<std::string>& shards, void* arena_base, uint64_t arena_bytes,
+                            std::string& err, const std::set<std::string>* skip, const ModelGeometry* geom) {
+    std::vector<GgufWeightEntry> entries;
+    if (!collect_gguf_entries(shards, skip, geom, entries, err)) return false;
+
+    constexpr uint64_t kAlign = 64;
+    std::vector<uint64_t> dst_offs(entries.size(), 0);
+    std::vector<bool> skipped(entries.size(), false);
+    uint64_t pool = 0;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if ((skip && skip->count(entries[i].name)) || entries[i].dst_bytes == 0) {
+            skipped[i] = true;
+            continue;
+        }
+        dst_offs[i] = pool;
+        pool += (entries[i].dst_bytes + kAlign - 1) / kAlign * kAlign;
+    }
+    if (arena_bytes < pool) {
+        err = "arena is " + std::to_string(arena_bytes) + " B but GGUF weights need " + std::to_string(pool);
+        return false;
+    }
+
+    table_.clear();
+    report_ = LoadReport{};
+    pack_dir_.clear();
+
+    uint8_t* dst_base = static_cast<uint8_t*>(arena_base);
+    std::FILE* cur = nullptr;
+    int cur_shard = -1;
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint16_t> bf16_buf;
+    const double t0 = now_ms();
+    double upload_ms = 0.0;
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        WeightRef wr;
+        wr.ne0 = e.ne0;
+        wr.ne1 = e.ne1;
+        wr.elements = e.ne0 * (e.ne1 > 0 ? e.ne1 : 1);
+        wr.kind = e.kind;
+        wr.code_bits = e.code_bits;
+        wr.src_off = e.src_off;
+        wr.src_bytes = e.src_bytes;
+        wr.file_id = e.shard_idx;
+        if (skipped[i]) {
+            wr.data = nullptr;
+            wr.resident = false;
+            wr.bytes = e.dst_bytes;
+            table_[e.name] = wr;
+            ++report_.tensors;
+            continue;
+        }
+        if (e.shard_idx != cur_shard) {
+            if (cur) std::fclose(cur);
+            cur = std::fopen(shards[(size_t) e.shard_idx].c_str(), "rb");
+            if (!cur) { err = "WeightTable::load_gguf: cannot open " + shards[(size_t) e.shard_idx]; return false; }
+            cur_shard = e.shard_idx;
+        }
+        raw_buf.resize((size_t) e.src_bytes);
+        if (!read_at(cur, e.src_off, raw_buf.data(), (size_t) e.src_bytes, err, e.name.c_str())) {
+            std::fclose(cur);
+            return false;
+        }
+        const void* upload_ptr = raw_buf.data();
+        if (e.dequant_q8_to_bf16) {
+            bf16_buf.resize((size_t) wr.elements);
+            dequant_q8_0_to_bf16(raw_buf.data(), bf16_buf.data(), (uint64_t) wr.elements / 32ull);
+            upload_ptr = bf16_buf.data();
+        }
+        const double tu0 = now_ms();
+        const cudaError_t ce = cudaMemcpy(dst_base + dst_offs[i], upload_ptr, (size_t) e.dst_bytes, cudaMemcpyHostToDevice);
+        upload_ms += now_ms() - tu0;
+        if (ce != cudaSuccess) {
+            std::fclose(cur);
+            err = "WeightTable::load_gguf: cudaMemcpy failed for " + e.name + ": " + cudaGetErrorString(ce);
+            return false;
+        }
+        wr.data = dst_base + dst_offs[i];
+        wr.bytes = e.dst_bytes;
+        wr.resident = true;
+        table_[e.name] = wr;
+        ++report_.tensors;
+    }
+    if (cur) std::fclose(cur);
+    report_.arena_bytes = pool;
+    report_.read_ms = now_ms() - t0 - upload_ms;
+    report_.upload_ms = upload_ms;
+    if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after load_gguf failed"; return false; }
+    return true;
 }
 
 }  // namespace illama::core

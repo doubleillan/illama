@@ -490,6 +490,11 @@ public:
     bool run_to_dev(int64_t layer, const int32_t* ids6, const float* w6, const float* x, void* out_dev);
     /// The same with `x` already on the device (the engine's attention output).  CUDA modes only.
     bool run_dev(int64_t layer, const int32_t* ids6, const float* w6, const void* x_dev, float* out);
+    /// True when `run_cuda_stream(layer, nt, ...)` runs 100% on-GPU with zero host sync (CUDA Graph capturable).
+    bool can_cuda_graph(int64_t layer, int nt) const;
+    /// Direct CUDA-stream execution on device tensors (`dev_x`, `dev_ids`, `dev_wts`, `dev_out`) from ggml-cuda.
+    bool run_cuda_stream(int64_t layer, int nt, const float* dev_x, const int32_t* dev_ids,
+                         const float* dev_wts, float* dev_out, void* stream);
 
     void close();
 
@@ -596,6 +601,9 @@ public:
     std::pair<int, int> lru_policy() const;
     bool lru_cpu_first() const;
     std::vector<uint32_t> recent_frequency(int64_t layer) const;
+    /// Non-blocking snapshot of recent routing counts for all [n_layers * n_experts].
+    /// Uses a dedicated cudaStreamNonBlocking copy stream so it never stalls the compute stream.
+    std::vector<uint32_t> recent_frequency_all_nonblocking() const;
     /// After that prompt: map the tail back and refill exactly the evicted experts into exactly their slots (from the
     /// RAM arena, else the file).  Returns the number refilled, or -1 with `err`.
     int64_t regrow_cache(std::string& err);

@@ -224,8 +224,27 @@ def prepare_native(cfg, options, catalog=None):
     elif selected or vision_overrides:
         result["vision"] = native_vision(cfg, options, catalog)
     if identity is None: return result
-    folder = _mtp_api().ensure_cache(Path(identity["path"]), layout.ROOT / "connection-data/cache/mtp")
+    selected_mtp = options.get('mtp-module')
+    mtp_row = selected_asset(catalog, 'mtp', selected_mtp) if selected_mtp not in (None, 'none', 'profile') else None
     args = result["args"]
+    if mtp_row and mtp_row.get('method') in ('dflash', 'draft-dflash'):
+        if '--native' in args:
+            base = Path(args[args.index('--native') + 1]).resolve()
+            bm, _, _ = _ple_header(str(base), _stamp(base))
+            dm, _, _ = _ple_header(str(identity["path"]), _stamp(Path(identity["path"])))
+            b_arch = bm.get('general.architecture', '')
+            b_embd = bm.get(b_arch + '.embedding_length')
+            d_embd = dm.get('dflash.embedding_length')
+            if b_embd and d_embd and b_embd != d_embd:
+                raise ValueError(f'선택한 DFlash 모듈(embd={d_embd})이 본체 모델(embd={b_embd})과 호환되지 않습니다.')
+        while "--mtp" in args:
+            i = args.index("--mtp"); del args[i:i+2]
+        if "--dflash" in args: args[args.index("--dflash") + 1] = str(identity["path"])
+        else: args.extend(["--dflash", str(identity["path"])])
+        return result
+    while "--dflash" in args:
+        i = args.index("--dflash"); del args[i:i+2]
+    folder = _mtp_api().ensure_cache(Path(identity["path"]), layout.ROOT / "connection-data/cache/mtp")
     if "--mtp" in args: args[args.index("--mtp") + 1] = str(folder)
     else: args.extend(["--mtp", str(folder)])
     return result

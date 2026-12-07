@@ -38,6 +38,23 @@ def sanitize_generation_metrics(value):
             "scope": "continuation" if value.get("scope") == "continuation" else "response"}
     if token_count(value.get('injected_tokens')):
         metrics['injected_tokens'] = value['injected_tokens']
+    draft_n = token_count(value.get('draft_n'))
+    draft_accepted = token_count(value.get('draft_n_accepted'))
+    if draft_n:
+        metrics['draft_n'] = draft_n
+        if draft_accepted is not None:
+            metrics['draft_n_accepted'] = draft_accepted
+        draft_steps = token_count(value.get('draft_verif_steps'))
+        if draft_steps:
+            metrics['draft_verif_steps'] = draft_steps
+        draft_mean = nonnegative_number(value.get('draft_mean_len'))
+        if draft_mean is not None:
+            metrics['draft_mean_len'] = draft_mean
+        per_pos = value.get('draft_acc_per_pos')
+        if isinstance(per_pos, list) and per_pos:
+            cleaned = [nonnegative_number(x) for x in per_pos]
+            if all(x is not None for x in cleaned):
+                metrics['draft_acc_per_pos'] = cleaned
     if "total_tokens" in value:
         metrics["total_tokens"] = token_count(value["total_tokens"])
     return metrics
@@ -65,7 +82,12 @@ def generation_metrics(result, *, completed=False):
         "generation_seconds": decode_ns / 1_000_000_000 if decode_ns is not None else None,
         "prompt_tokens": result.get("request_prompt_tokens", prompt_count),
         "injected_tokens": result.get("injected_tokens"),
-        "output_tokens": result.get("request_output_tokens", count)})
+        "output_tokens": result.get("request_output_tokens", count),
+        "draft_n": result.get("draft_n"),
+        "draft_n_accepted": result.get("draft_n_accepted"),
+        "draft_verif_steps": result.get("draft_verif_steps"),
+        "draft_mean_len": result.get("draft_mean_len"),
+        "draft_acc_per_pos": result.get("draft_acc_per_pos")})
     if completed:
         metrics["total_tokens"] = (token_count(result['request_total_tokens']) if 'request_total_tokens' in result
                                    else call_total_tokens(result))
@@ -113,6 +135,23 @@ def openai_metrics(result):
         rate = nonnegative_number(timings.get(source))
         if rate is not None:
             metrics[target] = rate
+    draft_n = token_count(timings.get('draft_n'))
+    draft_accepted = token_count(timings.get('draft_n_accepted'))
+    if draft_n:
+        metrics['draft_n'] = draft_n
+        if draft_accepted is not None:
+            metrics['draft_n_accepted'] = draft_accepted
+        draft_steps = token_count(timings.get('draft_verif_steps'))
+        if draft_steps:
+            metrics['draft_verif_steps'] = draft_steps
+        draft_mean = nonnegative_number(timings.get('draft_mean_len'))
+        if draft_mean is not None:
+            metrics['draft_mean_len'] = draft_mean
+        per_pos = timings.get('draft_acc_per_pos')
+        if isinstance(per_pos, list) and per_pos:
+            cleaned = [nonnegative_number(x) for x in per_pos]
+            if all(x is not None for x in cleaned):
+                metrics['draft_acc_per_pos'] = cleaned
     # illama: the wait for the model to load before this request (0 when it was already loaded)
     ready = nonnegative_number(((result.get('x_illama') or {}).get('measurement') or {}).get('ready_wait_ms'))
     if ready is not None:

@@ -1049,8 +1049,8 @@ struct llama_moe_cache::impl {
             err = "레이어 번호가 범위를 벗어났습니다.";
             return false;
         }
-        if (target_tier < 0 || target_tier > 2) {
-            err = "이동 대상 티어가 올바르지 않습니다 (0=VRAM, 1=RAM, 2=SSD).";
+        if (target_tier < 0 || target_tier > 3) {
+            err = "이동 대상 티어가 올바르지 않습니다 (0=VRAM, 1=RAM, 2=SSD, 3=slot-limits).";
             return false;
         }
         layer & l = layers[(size_t) il];
@@ -1068,6 +1068,59 @@ struct llama_moe_cache::impl {
             l.tier.assign((size_t) g.lru.n_expert, 1);
             const int32_t * cur_sm = (const int32_t *) l.slot_map->data;
             for (int32_t e = 0; e < g.lru.n_expert; ++e) if (cur_sm[e] >= 0) l.tier[(size_t) e] = 0;
+        }
+        if (target_tier == 3) {
+            if (req_experts.size() < 3) {
+                err = "슬롯 상한은 VRAM/RAM/SSD 3개 값이 필요합니다.";
+                return false;
+            }
+            const int32_t gpu_cap = req_experts[0];
+            const int32_t ram_cap = req_experts[1];
+            const int32_t file_cap = req_experts[2];
+            int64_t total_cap = (gpu_cap < 0 ? g.lru.n_expert : gpu_cap)
+                              + (ram_cap < 0 ? g.lru.n_expert : ram_cap)
+                              + (file_cap < 0 ? g.lru.n_expert : file_cap);
+            if (total_cap < g.lru.n_expert) {
+                err = "VRAM·RAM·SSD 상한의 합이 레이어의 전문가 수보다 작습니다.";
+                return false;
+            }
+            ggml_backend_synchronize(dev.backend);
+            int32_t * slots = g.lru.slot_map[(size_t) il];
+            std::vector<int32_t> gpu_res, ram_res;
+            for (int32_t e = 0; e < g.lru.n_expert; ++e) {
+                if (slots[e] >= 0) gpu_res.push_back(e);
+                else if (l.tier[(size_t) e] == 1) ram_res.push_back(e);
+            }
+            if (gpu_cap >= 0 && (int32_t) gpu_res.size() > gpu_cap) {
+                int32_t drop = (int32_t) gpu_res.size() - gpu_cap;
+                for (int32_t i = 0; i < drop; ++i) {
+                    const int32_t e = gpu_res[(size_t) i];
+                    const int32_t s = slots[e];
+                    if (s >= 0) {
+                        slots[e] = -1;
+                        g.lru.key_of[s] = -1;
+                        g.lru.move_to_head(s);
+                    }
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        const ggml_tensor * w = l.experts[ip];
+                        discard_host_pages((uint8_t *) w->data + e * w->nb[2], w->nb[2]);
+                    }
+                    l.tier[(size_t) e] = 2;
+                }
+            }
+            if (ram_cap >= 0 && (int32_t) ram_res.size() > ram_cap) {
+                int32_t drop = (int32_t) ram_res.size() - ram_cap;
+                for (int32_t i = 0; i < drop; ++i) {
+                    const int32_t e = ram_res[(size_t) i];
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        const ggml_tensor * w = l.experts[ip];
+                        discard_host_pages((uint8_t *) w->data + e * w->nb[2], w->nb[2]);
+                    }
+                    l.tier[(size_t) e] = 2;
+                }
+            }
+            l.uploaded_valid = false;
+            return true;
         }
         std::vector<int32_t> clean;
         clean.reserve(req_experts.size());

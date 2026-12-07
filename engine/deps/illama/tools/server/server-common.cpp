@@ -99,6 +99,17 @@ json server_slot_stats::to_json() const {
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;
+        if (n_draft_verif_steps > 0) {
+            base["draft_verif_steps"] = n_draft_verif_steps;
+            base["draft_mean_len"]    = 1.0 + (double) n_draft_accepted / (double) n_draft_verif_steps;
+            if (!n_accepted_per_pos.empty()) {
+                json per_pos = json::array();
+                for (uint64_t c : n_accepted_per_pos) {
+                    per_pos.push_back((double) c / (double) n_draft_verif_steps);
+                }
+                base["draft_acc_per_pos"] = std::move(per_pos);
+            }
+        }
     }
 
     return base;

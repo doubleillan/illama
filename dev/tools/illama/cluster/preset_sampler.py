@@ -41,7 +41,8 @@ def safe_settings(settings):
             result[key]=value
         elif key in bounds and type(value) is int and bounds[key][0]<=value<=bounds[key][1]:result[key]=value
         elif key in ('kv-cache','kv-cache-v') and value in engines.KV_TYPES:result[key]=value
-        elif key=='moe-tier' and value in ('tier','vram','auto'):result[key]=value
+        elif key=='moe-tier' and value in ('moe','dense','auto','tier','vram'):
+            result[key]={'vram':'dense','tier':'moe'}.get(value,value)
     return result
 
 

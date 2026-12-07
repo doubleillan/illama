@@ -794,31 +794,29 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         const char* key;
         int64_t core::ModelGeometry::*field;
     };
+    // True compile-time kernel invariants (head/state/indexer/HC stream widths).
+    // Layer count, n_embd, n_ff, head counts, ssm_v_heads, hc_lr, n_expert, and n_expert_used are runtime-parameterized.
     const Pin pins[] = {
-        {"block_count", &core::ModelGeometry::n_layers},
-        {"embedding_length", &core::ModelGeometry::n_embd},
         {"full_attention_interval", &core::ModelGeometry::qsa_interval},
         {"ssm.state_size", &core::ModelGeometry::ssm_state_size},
-        {"ssm.group_count", &core::ModelGeometry::ssm_k_heads},
-        {"ssm.time_step_rank", &core::ModelGeometry::ssm_v_heads},
         {"ssm.conv_kernel", &core::ModelGeometry::ssm_d_conv},
-        {"ssm.inner_size", &core::ModelGeometry::ssm_value_dim},
-        {"attention.head_count", &core::ModelGeometry::n_head},
-        {"attention.head_count_kv", &core::ModelGeometry::n_head_kv},
         {"attention.key_length", &core::ModelGeometry::head_dim},
-        {"rope.dimension_count", &core::ModelGeometry::n_rot},
-        {"attention.indexer.head_count", &core::ModelGeometry::idx_q_heads},
         {"attention.indexer.key_length", &core::ModelGeometry::idx_key_dim},
-        {"attention.compress_ratios", &core::ModelGeometry::idx_block},
-        {"attention.indexer.top_k", &core::ModelGeometry::idx_top_k},
         {"hyper_connection.count", &core::ModelGeometry::hc},
-        {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr},
-        {"expert_feed_forward_length", &core::ModelGeometry::n_ff},
     };
     for (const Pin& pin : pins)
         if (g.*pin.field != c.*pin.field)
             return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
                    ", the kernels are compiled for " + std::to_string(c.*pin.field);
+    if (g.n_layers <= 0 || g.n_embd <= 0 || (g.n_embd % 64) != 0) {
+        return "qwen4exp.embedding_length (" + std::to_string(g.n_embd) + ") must be a positive multiple of 64";
+    }
+    if (g.n_ff <= 0 || (g.n_ff % 64) != 0) {
+        return "qwen4exp.expert_feed_forward_length (" + std::to_string(g.n_ff) + ") must be a positive multiple of 64";
+    }
+    if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) {
+        return "qwen4exp.ssm.inner_size (" + std::to_string(g.ssm_value_dim) + ") != ssm_state_size * ssm_v_heads";
+    }
     // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
     if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
         char buf[160];

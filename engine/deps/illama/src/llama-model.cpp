@@ -1,4 +1,7 @@
 #include "llama-model.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -3846,6 +3849,18 @@ void llama_model_set_moe_ext(llama_model * model, llama_moe_ext_fn fn, void * us
     model->moe_ext_user_data = user_data;
 }
 
+void llama_model_set_moe_ext_cuda(llama_model * model, llama_moe_ext_cuda_fn fn,
+                                  llama_moe_ext_cuda_graph_ok_fn graph_ok_fn, void * user_data) {
+    if (!model) {
+        return;
+    }
+    model->moe_ext_cuda_fn = fn;
+    model->moe_ext_cuda_graph_ok_fn = graph_ok_fn;
+    if (user_data) {
+        model->moe_ext_user_data = user_data;
+    }
+}
+
 void llama_model_layer_range(const llama_model * model, int32_t * lo, int32_t * hi) {
     const auto & hp = model->hparams;
     *lo = hp.stage_split() ? hp.stage_lo : 0;
@@ -3858,6 +3873,81 @@ int32_t llama_model_n_layer_nextn(const llama_model * model) {
 
 int32_t llama_model_dflash_selector_top_k(const llama_model * model) {
     return model->hparams.dflash_selector_top_k;
+}
+
+int32_t llama_model_dflash_block_size(const llama_model * model) {
+    return (int32_t) model->hparams.dflash_block_size;
+}
+
+int32_t llama_model_dflash_target_layers(const llama_model * model, int32_t * out, int32_t max_n) {
+    const int32_t n = (int32_t) model->target_layer_ids.size();
+    if (out != nullptr && max_n > 0) {
+        const int32_t copy_n = std::min(n, max_n);
+        for (int32_t i = 0; i < copy_n; ++i) {
+            out[i] = model->target_layer_ids[i];
+        }
+    }
+    return n;
+}
+
+bool llama_model_set_external_tok_embd_output(
+        llama_model * model,
+        int           cuda_dev,
+        const void *  tok_embd_dev,
+        int           tok_embd_type,
+        size_t        tok_embd_bytes,
+        const void *  output_dev,
+        int           output_type,
+        size_t        output_bytes) {
+#ifdef GGML_USE_CUDA
+    if (model == nullptr) {
+        return false;
+    }
+    const int64_t n_embd  = model->hparams.n_embd;
+    const int64_t n_vocab = (int64_t) model->vocab.n_tokens();
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) {
+        return false;
+    }
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    auto bind_one = [&](const char * name, const void * ptr, int gtype, size_t nbytes, ggml_tensor * & slot) -> bool {
+        if (slot != nullptr || ptr == nullptr || nbytes == 0) {
+            return true;
+        }
+        ggml_backend_buffer_t raw_buf = ggml_backend_cuda_buffer_from_ptr(cuda_dev, const_cast<void *>(ptr), nbytes);
+        if (raw_buf == nullptr) {
+            return false;
+        }
+        ggml_backend_buffer_set_usage(raw_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), (enum ggml_type) gtype, n_embd, n_vocab);
+        ggml_set_name(t, name);
+        t->buffer = raw_buf;
+        t->data   = const_cast<void *>(ptr);
+        bufs.emplace_back(raw_buf);
+        slot = t;
+        return true;
+    };
+    if (!bind_one("token_embd.weight", tok_embd_dev, tok_embd_type, tok_embd_bytes, model->tok_embd)) {
+        return false;
+    }
+    if (!bind_one("output.weight", output_dev, output_type, output_bytes, model->output)) {
+        return false;
+    }
+    if (!bufs.empty()) {
+        model->pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+    }
+    return true;
+#else
+    (void) model; (void) cuda_dev;
+    (void) tok_embd_dev; (void) tok_embd_type; (void) tok_embd_bytes;
+    (void) output_dev; (void) output_type; (void) output_bytes;
+    return false;
+#endif
 }
 
 int32_t llama_model_n_embd_inp_enc(const llama_model * model) {
@@ -4469,4 +4559,199 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
     }
 
     return n_tokens * (uint32_t) tensor->ne[0];
+}
+
+int32_t llama_model::move_component_tensors(const char * component, int32_t layer, bool target_gpu, bool is_draft_model, std::string & err) {
+    const std::string comp = component ? component : "";
+    ggml_backend_dev_t gpu_dev = nullptr;
+    for (const auto & ld : devices) {
+        if (ld.dev && ggml_backend_dev_type(ld.dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+            gpu_dev = ld.dev;
+            break;
+        }
+    }
+    ggml_backend_buffer_type_t dst_buft = nullptr;
+    if (target_gpu) {
+        if (gpu_dev) {
+            dst_buft = ggml_backend_dev_buffer_type(gpu_dev);
+        }
+        if (!dst_buft) {
+            err = "사용 가능한 GPU 백엔드가 없습니다.";
+            return -1;
+        }
+    } else {
+        // Use GPU-pinned host RAM (CUDA_Host) when moving weights to RAM for faster DMA/UVA access.
+        dst_buft = gpu_dev ? ggml_backend_dev_host_buffer_type(gpu_dev) : nullptr;
+        if (!dst_buft) {
+            dst_buft = ggml_backend_cpu_buffer_type();
+        }
+    }
+
+    const std::string layer_prefix = layer >= 0 ? ("blk." + std::to_string(layer) + ".") : "blk.";
+    auto matches = [&](const std::string & tname) -> bool {
+        if (comp == "draft") {
+            return is_draft_model || tname.rfind("mtp.", 0) == 0;
+        }
+        if (comp == "engram") {
+            return tname.find("per_layer_token_embd") != std::string::npos ||
+                   tname.find("engram") != std::string::npos;
+        }
+        if (comp == "common") {
+            return tname.rfind("blk.", 0) != 0 &&
+                   tname.rfind("mtp.", 0) != 0 &&
+                   tname.find("per_layer_token_embd") == std::string::npos &&
+                   tname.find("engram") == std::string::npos;
+        }
+        if (comp == "non_expert") {
+            return tname.rfind(layer_prefix, 0) == 0 &&
+                   tname.find("_exps") == std::string::npos;
+        }
+        return false;
+    };
+
+    std::vector<ggml_tensor *> to_move;
+    const size_t align = std::max<size_t>(ggml_backend_buft_get_alignment(dst_buft), 32);
+    size_t total_bytes = 0;
+
+    for (const auto & [tname, t] : tensors_by_name) {
+        if (!t || !t->buffer || !t->data || t->view_src) {
+            continue;
+        }
+        if (!matches(tname)) {
+            continue;
+        }
+        const bool is_host = ggml_backend_buffer_is_host(t->buffer);
+        if (target_gpu && !is_host) {
+            continue; // already on GPU
+        }
+        if (!target_gpu && is_host) {
+            continue; // already on RAM/host
+        }
+        const size_t sz = ggml_backend_buft_get_alloc_size(dst_buft, t);
+        if (sz == 0) {
+            continue;
+        }
+        to_move.push_back(t);
+        total_bytes += GGML_PAD(sz, align);
+    }
+
+    if (to_move.empty()) {
+        return 0;
+    }
+
+    ggml_backend_buffer_ptr new_buf { ggml_backend_buft_alloc_buffer(dst_buft, total_bytes) };
+    if (!new_buf && !target_gpu && dst_buft != ggml_backend_cpu_buffer_type()) {
+        // Fallback to standard CPU RAM if OS pinned-memory limit is reached.
+        dst_buft = ggml_backend_cpu_buffer_type();
+        const size_t cpu_align = std::max<size_t>(ggml_backend_buft_get_alignment(dst_buft), 32);
+        total_bytes = 0;
+        for (ggml_tensor * t : to_move) {
+            total_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(dst_buft, t), cpu_align);
+        }
+        new_buf.reset(ggml_backend_buft_alloc_buffer(dst_buft, total_bytes));
+    }
+    if (!new_buf) {
+        err = target_gpu
+                ? "VRAM 공간이 부족하여 텐서를 이동할 수 없습니다."
+                : "RAM 공간이 부족하여 텐서를 이동할 수 없습니다.";
+        return -1;
+    }
+    ggml_backend_buffer_set_usage(new_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    const size_t eff_align = std::max<size_t>(ggml_backend_buft_get_alignment(dst_buft), 32);
+    uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(new_buf.get());
+    size_t offset = 0;
+    std::vector<uint8_t> staging;
+    std::unordered_set<ggml_backend_buffer_t> touched_gpu_bufs;
+
+    for (ggml_tensor * t : to_move) {
+        if (!target_gpu && t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+            touched_gpu_bufs.insert(t->buffer);
+        }
+        const size_t nbytes = ggml_nbytes(t);
+        const size_t alloc_sz = ggml_backend_buft_get_alloc_size(dst_buft, t);
+        staging.resize(nbytes);
+        ggml_backend_tensor_get(t, staging.data(), 0, nbytes);
+
+        t->buffer = new_buf.get();
+        t->data   = base + offset;
+        ggml_backend_buffer_init_tensor(new_buf.get(), t);
+        ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
+
+        offset += GGML_PAD(alloc_sz, eff_align);
+    }
+
+    // Track new buffer ownership on the model.
+    std::vector<ggml_backend_buffer_ptr> added;
+    added.push_back(std::move(new_buf));
+    pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(nullptr), std::move(added));
+
+    // When moving weights out of GPU to RAM, compact partially-emptied GPU buffers so VRAM is physically freed.
+    if (!target_gpu && !touched_gpu_bufs.empty()) {
+        for (ggml_backend_buffer_t old_buf : touched_gpu_bufs) {
+            std::vector<ggml_tensor *> remaining;
+            ggml_backend_buffer_type_t gpu_buft = ggml_backend_buffer_get_type(old_buf);
+            const size_t g_align = std::max<size_t>(ggml_backend_buft_get_alignment(gpu_buft), 32);
+            size_t rem_bytes = 0;
+            for (const auto & [_, t] : tensors_by_name) {
+                if (t && t->buffer == old_buf && t->data && !t->view_src) {
+                    remaining.push_back(t);
+                    rem_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(gpu_buft, t), g_align);
+                }
+            }
+            if (remaining.empty() || rem_bytes == 0) {
+                continue; // fully emptied: released below
+            }
+            if (rem_bytes + (4ULL << 20) >= ggml_backend_buffer_get_size(old_buf)) {
+                continue; // negligible savings
+            }
+            // Stage remaining GPU tensors in host RAM, free the old larger GPU buffer first, then allocate compact GPU buffer.
+            std::vector<std::vector<uint8_t>> host_copies(remaining.size());
+            for (size_t i = 0; i < remaining.size(); ++i) {
+                const size_t nb = ggml_nbytes(remaining[i]);
+                host_copies[i].resize(nb);
+                ggml_backend_tensor_get(remaining[i], host_copies[i].data(), 0, nb);
+            }
+            for (auto & [_, bufs] : pimpl->ctxs_bufs) {
+                bufs.erase(std::remove_if(bufs.begin(), bufs.end(), [&](const ggml_backend_buffer_ptr & b) {
+                    return b && b.get() == old_buf;
+                }), bufs.end());
+            }
+            ggml_backend_buffer_ptr compact_buf { ggml_backend_buft_alloc_buffer(gpu_buft, rem_bytes) };
+            if (compact_buf) {
+                ggml_backend_buffer_set_usage(compact_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                uint8_t * gbase = (uint8_t *) ggml_backend_buffer_get_base(compact_buf.get());
+                size_t goff = 0;
+                for (size_t i = 0; i < remaining.size(); ++i) {
+                    ggml_tensor * t = remaining[i];
+                    const size_t nb = host_copies[i].size();
+                    const size_t asz = ggml_backend_buft_get_alloc_size(gpu_buft, t);
+                    t->buffer = compact_buf.get();
+                    t->data   = gbase + goff;
+                    ggml_backend_buffer_init_tensor(compact_buf.get(), t);
+                    ggml_backend_tensor_set(t, host_copies[i].data(), 0, nb);
+                    goff += GGML_PAD(asz, g_align);
+                }
+                std::vector<ggml_backend_buffer_ptr> cadded;
+                cadded.push_back(std::move(compact_buf));
+                pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(nullptr), std::move(cadded));
+            }
+        }
+    }
+
+    // Release any old buffers with zero remaining live tensors.
+    std::unordered_set<ggml_backend_buffer_t> live_bufs;
+    live_bufs.reserve(tensors_by_name.size());
+    for (const auto & [_, t] : tensors_by_name) {
+        if (t && t->buffer) {
+            live_bufs.insert(t->buffer);
+        }
+    }
+    for (auto & [_, bufs] : pimpl->ctxs_bufs) {
+        bufs.erase(std::remove_if(bufs.begin(), bufs.end(), [&](const ggml_backend_buffer_ptr & b) {
+            return b && !live_bufs.count(b.get());
+        }), bufs.end());
+    }
+
+    return (int32_t) to_move.size();
 }

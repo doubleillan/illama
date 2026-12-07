@@ -16,6 +16,9 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1012,6 +1015,25 @@ public:
         metrics.reset_bucket();
     }
 
+    bool has_ctx_tgt() const {
+        return ctx_tgt != nullptr;
+    }
+
+    std::vector<llama_moe_cache::placement> get_expert_placement_snapshot() const {
+        return ctx_tgt ? ctx_tgt->expert_placement_snapshot() : std::vector<llama_moe_cache::placement>{};
+    }
+
+    bool get_dense_activity(int32_t & n_layers, uint32_t & total_toks) const {
+        if (!ctx_tgt) return false;
+        const llama_model * mdl = llama_get_model(ctx_tgt);
+        if (!mdl) return false;
+        n_layers = llama_model_n_layer(mdl);
+        const auto perf = llama_perf_context(ctx_tgt);
+        const int64_t tot = (int64_t) perf.n_p_eval + (int64_t) perf.n_eval;
+        total_toks = (uint32_t) (tot > 0 ? tot : 0);
+        return n_layers > 0;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1715,6 +1737,9 @@ private:
 
         illama_report_memory(ctx_tgt, "target", params_base.model.path);
         illama_report_memory(ctx_dft, "draft", params_base.speculative.draft.mparams.path);
+#ifdef GGML_USE_CUDA
+        ggml_cuda_moe_freq_init(0, 0);
+#endif
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
@@ -1734,6 +1759,12 @@ private:
             slot.callback_on_release = [this](int id_slot) {
                 illama_report_memory(ctx_tgt, "target", params_base.model.path);
                 illama_report_memory(ctx_dft, "draft", params_base.speculative.draft.mparams.path);
+                if (void * moe_h = llama_get_serve_moe_handle()) {
+                    if (const auto * hooks = llama_get_serve_moe_hooks(); hooks && hooks->seed_and_report) {
+                        char err_buf[256] = {};
+                        hooks->seed_and_report(moe_h, ctx_tgt, params_base.model.path.c_str(), err_buf, sizeof(err_buf));
+                    }
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -3393,6 +3424,42 @@ private:
                         {"target", target_name},
                         {"moved", task.expert_move.experts},
                         {"cache_placement", placement},
+                    };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_TENSOR_MOVE:
+                {
+                    if (!ctx_tgt) {
+                        send_error(task, "모델이 아직 로드되지 않았습니다.", ERROR_TYPE_UNAVAILABLE);
+                        break;
+                    }
+                    const bool is_draft_comp = (task.tensor_move.component == "draft");
+                    llama_context * target_ctx = (is_draft_comp && ctx_dft) ? ctx_dft : ctx_tgt;
+                    const int32_t layer_arg = (is_draft_comp && ctx_dft) ? -2 : task.tensor_move.layer;
+                    char err_buf[512] = {};
+                    const int32_t moved = llama_move_component_tensors(
+                            target_ctx,
+                            task.tensor_move.component.c_str(),
+                            layer_arg,
+                            task.tensor_move.target_gpu,
+                            err_buf, sizeof(err_buf));
+                    if (moved < 0) {
+                        send_error(task, err_buf[0] ? err_buf : "텐서 이동 실패", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    illama_report_memory(ctx_tgt, "target", params_base.model.path);
+                    if (ctx_dft) {
+                        illama_report_memory(ctx_dft, "draft", params_base.speculative.draft.mparams.path);
+                    }
+                    auto res = std::make_unique<server_task_result_json>();
+                    res->id = task.id;
+                    res->data = {
+                        {"ok", true},
+                        {"component", task.tensor_move.component},
+                        {"layer", task.tensor_move.layer},
+                        {"target", task.tensor_move.target_gpu ? "gpu" : "ram"},
+                        {"moved_tensors", moved},
+                        {"live_moved", true},
                     };
                     queue_results.send(std::move(res));
                 } break;
@@ -5088,6 +5155,7 @@ private:
             for (size_t i = 0; i < n_accepted && i < n_accepted_per_pos.size(); ++i) {
                 n_accepted_per_pos[i]++;
             }
+            slot.stats.n_accepted_per_pos = n_accepted_per_pos;
 
             // add accepted tokens to the prompt
             slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - n_draft);
@@ -6016,6 +6084,173 @@ void server_routes::init_routes() {
             }
             task.expert_move.experts.push_back(item.get<int32_t>());
         }
+        res->rd.post_task(std::move(task), true);
+        auto result = res->rd.next(req.should_stop);
+        if (!result) {
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_experts_activity = [this](const server_http_req &) {
+        auto res = create_response(true);
+        if (void * moe_h = llama_get_serve_moe_handle()) {
+            if (const auto * hooks = llama_get_serve_moe_hooks(); hooks && hooks->activity_snapshot) {
+                std::string payload;
+                auto emit_cb = [](const char * data, size_t len, void * user) {
+                    static_cast<std::string *>(user)->assign(data, len);
+                };
+                if (hooks->activity_snapshot(moe_h, emit_cb, &payload) && !payload.empty()) {
+                    res->status = 200;
+                    res->content_type = "application/json; charset=utf-8";
+                    res->data = std::move(payload);
+                    return res;
+                }
+            }
+        }
+        if (ctx_server.has_ctx_tgt()) {
+            const auto snap = ctx_server.get_expert_placement_snapshot();
+            json layers = json::array();
+            int32_t max_exp = 0;
+            int32_t max_layer = -1;
+            for (const auto & c : snap) {
+                if (c.n_expert <= 0) continue;
+                if (c.n_expert > max_exp) max_exp = c.n_expert;
+                if (c.layer > max_layer) max_layer = c.layer;
+                std::vector<int> tier((size_t) c.n_expert, 2);
+                for (int32_t e : c.ram_experts) {
+                    if (e >= 0 && e < c.n_expert) tier[(size_t) e] = 1;
+                }
+                for (int32_t e : c.experts) {
+                    if (e >= 0 && e < c.n_expert) tier[(size_t) e] = 0;
+                }
+                std::vector<uint32_t> freq = c.recent_freq;
+                if (freq.size() != (size_t) c.n_expert) freq.assign((size_t) c.n_expert, 0);
+                layers.push_back({
+                    {"layer", c.layer},
+                    {"tier", std::move(tier)},
+                    {"freq", std::move(freq)},
+                });
+            }
+            if (!layers.empty()) {
+                res->ok({
+                    {"ok", true},
+                    {"live", true},
+                    {"source", "llama-moe-cache"},
+                    {"n_layers", max_layer + 1},
+                    {"n_experts", max_exp},
+                    {"layers", std::move(layers)},
+                });
+                return res;
+            }
+#ifdef GGML_USE_CUDA
+            {
+                int32_t nl = 0, nx = 0;
+                if (ggml_cuda_moe_freq_read(&nl, &nx, nullptr, 0) && nl > 0 && nx > 1) {
+                    std::vector<uint32_t> buf((size_t) nl * (size_t) nx, 0);
+                    if (ggml_cuda_moe_freq_read(&nl, &nx, buf.data(), buf.size())) {
+                        json cuda_layers = json::array();
+                        std::vector<int> all_vram((size_t) nx, 0);
+                        for (int32_t l = 0; l < nl; ++l) {
+                            const size_t base = (size_t) l * (size_t) nx;
+                            std::vector<uint32_t> lf(buf.begin() + base, buf.begin() + base + nx);
+                            cuda_layers.push_back({
+                                {"layer", l},
+                                {"tier", all_vram},
+                                {"freq", std::move(lf)},
+                            });
+                        }
+                        if (!cuda_layers.empty()) {
+                            res->ok({
+                                {"ok", true},
+                                {"live", true},
+                                {"source", "ggml-cuda-vram"},
+                                {"n_layers", nl},
+                                {"n_experts", nx},
+                                {"layers", std::move(cuda_layers)},
+                            });
+                            return res;
+                        }
+                    }
+                }
+            }
+#endif
+            {
+                int32_t nl = 0;
+                uint32_t toks = 0;
+                if (ctx_server.get_dense_activity(nl, toks) && nl > 0) {
+                    json dense_layers = json::array();
+                    const std::vector<int> one_tier = {0};
+                    const std::vector<uint32_t> one_freq = {toks};
+                    for (int32_t l = 0; l < nl; ++l) {
+                        dense_layers.push_back({
+                            {"layer", l},
+                            {"tier", one_tier},
+                            {"freq", one_freq},
+                        });
+                    }
+                    res->ok({
+                        {"ok", true},
+                        {"live", true},
+                        {"source", "llama-dense"},
+                        {"n_layers", nl},
+                        {"n_experts", 1},
+                        {"layers", std::move(dense_layers)},
+                    });
+                    return res;
+                }
+            }
+            res->ok({
+                {"ok", true},
+                {"live", true},
+                {"source", "llama-moe-cache"},
+                {"n_layers", 0},
+                {"n_experts", 0},
+                {"layers", json::array()},
+            });
+            return res;
+        }
+        res->ok({
+            {"ok", true},
+            {"live", false},
+            {"source", "none"},
+            {"n_layers", 0},
+            {"n_experts", 0},
+            {"layers", json::array()},
+        });
+        return res;
+    };
+
+    this->post_tensors_move = [this](const server_http_req & req) {
+        auto res = create_response();
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string comp = body.value("component", "");
+        if (comp != "non_expert" && comp != "common" && comp != "engram" && comp != "draft") {
+            res->error(format_error_response("component는 non_expert, common, engram, draft 중 하나여야 합니다.", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        const std::string target = body.value("target", "gpu");
+        if (target != "gpu" && target != "ram") {
+            res->error(format_error_response("target은 gpu 또는 ram이어야 합니다.", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        server_task task(SERVER_TASK_TYPE_TENSOR_MOVE);
+        task.id = res->rd.get_new_id();
+        task.tensor_move.component = comp;
+        task.tensor_move.layer = body.contains("layer") && body.at("layer").is_number_integer()
+                ? body.at("layer").get<int32_t>() : -1;
+        task.tensor_move.target_gpu = (target == "gpu") ? 1 : 0;
         res->rd.post_task(std::move(task), true);
         auto result = res->rd.next(req.should_stop);
         if (!result) {

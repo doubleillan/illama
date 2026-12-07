@@ -89,6 +89,9 @@
 #include "illama/program/message_boundary.hpp"
 #include "illama/spec/draft_policy.hpp"
 #include "illama/spec/draft_source.hpp"
+#ifdef ILLAMA_WITH_LLAMA
+#include "illama/core/dflash_bridge.hpp"
+#endif
 #include "illama/spec/suffix_drafter.hpp"
 #include "illama/program/batch_groups.hpp"
 #include "illama/kernels/cvec.hpp"
@@ -703,6 +706,8 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// --dflash FILE: DFlash / DFlash2 GGUF draft model (bridged through llama.lib, sharing native tok_embd/head)
+    std::string dflash;
     /// A control vector on the residual stream (illama/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -2103,6 +2108,7 @@ int main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--dflash") o.dflash = next("--dflash");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -2822,9 +2828,88 @@ int main(int argc, char** argv) {
     // Plan v0.3 P6: where the experts live.  A native pack (tools/iq_pack.py: the IQ2_XS / IQ3_XXS files) keeps
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
+    // When --native is given without an existing pack directory, load experts and dense weights directly from GGUF.
+    const bool direct_gguf = !o.native_shards.empty() &&
+        (o.pack.empty() || !std::filesystem::exists(o.pack + "/index.txt"));
     {
-        const illama::core::ModelGeometry g0;
-        if (!illama::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
+        illama::core::ModelGeometry g0;
+        if (!o.native_shards.empty()) {
+            try {
+                illama::GgufFile mf(o.native_shards[0]);
+                std::string gerr = illama::read_geometry(mf, g0);
+                if (!gerr.empty()) {
+                    std::fprintf(stderr, "illama generate: %s\n", gerr.c_str());
+                    return 1;
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "illama generate: %s\n", ex.what());
+                return 1;
+            }
+        }
+        if (direct_gguf) {
+            illama::kernels::cpu::ExpertLayout L;
+            L.native = true;
+            L.version = illama::kernels::cpu::kExpertLayoutVersion;
+            L.n_layers = g0.n_layers;
+            L.n_expert = g0.n_expert;
+            L.fmt.resize((size_t) g0.n_layers);
+            L.offset.assign((size_t) g0.n_layers, 0);
+            L.bytes.assign((size_t) g0.n_layers, 0);
+            L.gguf_off.assign((size_t) (3 * g0.n_layers), 0);
+            L.gguf_file.assign((size_t) (3 * g0.n_layers), std::string());
+            std::vector<int> gt((size_t) g0.n_layers, -1), ut((size_t) g0.n_layers, -1), dt((size_t) g0.n_layers, -1);
+            try {
+                for (size_t si = 0; si < o.native_shards.size(); ++si) {
+                    illama::GgufFile sf(o.native_shards[si]);
+                    const std::string fname = si == 0 ? std::string() : std::filesystem::path(o.native_shards[si]).filename().string();
+                    for (const auto& t : sf.tensors()) {
+                        if (t.name.rfind("blk.", 0) != 0) continue;
+                        int role = -1;
+                        if (t.name.ends_with(".ffn_gate_exps.weight")) role = 0;
+                        else if (t.name.ends_with(".ffn_up_exps.weight")) role = 1;
+                        else if (t.name.ends_with(".ffn_down_exps.weight")) role = 2;
+                        else continue;
+                        const int64_t l = std::atoll(t.name.c_str() + 4);
+                        if (l < 0 || l >= g0.n_layers) continue;
+                        L.gguf_off[(size_t) (3 * l + role)] = sf.data_start() + t.offset;
+                        L.gguf_file[(size_t) (3 * l + role)] = fname;
+                        if (role == 0) gt[(size_t) l] = (int) t.type;
+                        else if (role == 1) ut[(size_t) l] = (int) t.type;
+                        else dt[(size_t) l] = (int) t.type;
+                    }
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "illama generate: direct GGUF expert scan failed: %s\n", ex.what());
+                return 1;
+            }
+            uint64_t off_acc = 0;
+            L.max_blob = 0;
+            for (int64_t l = 0; l < g0.n_layers; ++l) {
+                if (gt[(size_t) l] < 0 || ut[(size_t) l] < 0 || dt[(size_t) l] < 0) {
+                    std::fprintf(stderr, "illama generate: direct GGUF missing expert tensors at layer %lld\n", (long long) l);
+                    return 1;
+                }
+                if (gt[(size_t) l] != ut[(size_t) l]) {
+                    std::fprintf(stderr, "illama generate: direct GGUF gate/up type mismatch at layer %lld\n", (long long) l);
+                    return 1;
+                }
+                illama::kernels::cpu::NativeFmt f;
+                if (!illama::kernels::cpu::native_fmt(gt[(size_t) l], dt[(size_t) l], g0.n_embd, g0.n_ff, f, err)) {
+                    std::fprintf(stderr, "illama generate: %s\n", err.c_str());
+                    return 1;
+                }
+                L.fmt[(size_t) l] = f;
+                L.offset[(size_t) l] = off_acc;
+                L.bytes[(size_t) l] = f.bytes;
+                if (f.bytes > L.max_blob) L.max_blob = f.bytes;
+                off_acc += (uint64_t) g0.n_expert * (uint64_t) f.bytes;
+            }
+            L.total = off_acc;
+            illama::kernels::cpu::expert_layout_set(L);
+            std::fprintf(stderr, "illama generate: direct GGUF expert layout (%lld layers x %lld experts, H=%lld FF=%lld, max_blob=%.2f MB)\n",
+                         (long long) g0.n_layers, (long long) g0.n_expert, (long long) g0.n_embd, (long long) g0.n_ff,
+                         (double) L.max_blob / 1e6);
+        } else if (!illama::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err, g0.n_embd, g0.n_ff)) {
             std::fprintf(stderr, "illama generate: %s\n", err.c_str());
             return 1;
         }
@@ -3073,14 +3158,14 @@ int main(int argc, char** argv) {
         // the PLE module validates its canonical key at construction (8 MB); a native pack has none to load
         if (!native_pack) skip.erase("blk.1.ple_key.weight");
         // #326: a --compat-bf16 pack (OrcaRouter IQ3_XXS) keeps its BF16 key in the arena
-        if (native_pack && !illama::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
+        if (native_pack && !direct_gguf && !illama::core::NativeDense::keep_unquantized_ple_key(o.pack, skip, err)) {
             std::fprintf(stderr, "illama generate: %s\n", err.c_str());
             return 1;
         }
         if (native_pack) skip.insert("token_embd.weight");
         // ILLAMA_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded
-        if (!o.native_dense_gguf.empty() && !multi_gpu && illama::core::NativeDense::hc_q8_requested())
+        if (!o.native_dense_gguf.empty() && !direct_gguf && !multi_gpu && illama::core::NativeDense::hc_q8_requested())
             illama::core::NativeDense::add_hc_skip(o.pack, skip);
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
@@ -3130,7 +3215,12 @@ int main(int argc, char** argv) {
                      (long long) split_at[0] - 1);
     }
     uint64_t pool_bytes = 0;
-    if (!illama::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (direct_gguf) {
+        if (!illama::core::WeightTable::pool_bytes_gguf(o.native_shards, pool_bytes, err, skip.empty() ? nullptr : &skip, &g)) {
+            std::fprintf(stderr, "illama generate: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!illama::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "illama generate: %s\n", err.c_str());
         return 1;
     }
@@ -3174,7 +3264,12 @@ int main(int argc, char** argv) {
         return s;
     };
     illama::core::WeightTable wt;
-    if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
+    if (direct_gguf) {
+        if (!wt.load_gguf(o.native_shards, arena, pool_bytes, err, skip.empty() ? nullptr : &skip, &g)) {
+            std::fprintf(stderr, "illama generate: %s\n", err.c_str());
+            return 1;
+        }
+    } else if (!wt.load(o.pack, arena, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "illama generate: %s\n", err.c_str());
         return 1;
     }
@@ -4693,6 +4788,17 @@ int main(int argc, char** argv) {
                      (unsigned long long) native_head.weight_bytes(),
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - head_t0).count());
     }
+#ifdef ILLAMA_WITH_LLAMA
+    illama::core::NativeDFlash dflash;
+    if (!o.dflash.empty()) {
+        if (o.spec < 2) o.spec = 8;
+        if (!dflash.init(o.dflash, &native_embed, &native_head, native_head.loaded() ? native_head.device() : 0,
+                         g.n_embd, n_vocab, (int) g.n_layers, (int) o.max_context, err)) {
+            std::fprintf(stderr, "illama generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
+#endif
     std::vector<float> logits((size_t) n_vocab);
     mem_mark("the native head");
     float* d_logits = nullptr;
@@ -7277,6 +7383,11 @@ int main(int argc, char** argv) {
         // neither fires, plain one-token-per-round decoding - slower, never wrong: the verify window still
         // confirms every emitted token against the real model regardless of where the draft came from.
         const bool use_mtp = !o.mtp.empty();
+#ifdef ILLAMA_WITH_LLAMA
+        const bool use_dflash = dflash.loaded();
+#else
+        const bool use_dflash = false;
+#endif
         // ILLAMA_PREFILL_HELPER_SOURCE (opt-in): the prompt path may take a blob a helper's VRAM cache already
         // holds from that cache instead of reading the files again.  The helpers are idle while a prompt is read
         // (the serve path is serial: no batch slots), so the copy needs no ordering against their kernel streams.
@@ -8567,6 +8678,25 @@ int main(int argc, char** argv) {
         // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
         // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
         static const bool split_mtp_batch = illama::program::draft_kv::split_env_on(std::getenv("ILLAMA_SPLIT_MTP_BATCH"));
+#ifdef ILLAMA_WITH_LLAMA
+        int64_t dflash_ctx_pos = 0;
+        if (use_dflash) {
+            if (!ver.set_dflash_layers(dflash.target_layers(), err)) {
+                std::fprintf(stderr, "illama serve: %s\n", err.c_str());
+                return 1;
+            }
+            sp.dflash_layers = dflash.target_layers();
+            sp.on_dflash_chunk = [&](const float* host_kn, int64_t T_df, int64_t p0_df, std::string& e) -> bool {
+                if (p0_df == 0 || p0_df != dflash_ctx_pos) {
+                    dflash.reset();
+                    dflash_ctx_pos = p0_df;
+                }
+                if (!dflash.inject(host_kn, (int) T_df, e)) return false;
+                dflash_ctx_pos += T_df;
+                return true;
+            };
+        }
+#endif
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
@@ -8727,6 +8857,77 @@ int main(int argc, char** argv) {
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+
+        // Zero-disk-write pure-RAM shared memory telemetry for live expert activation UI.
+        struct NativeActivityMmap {
+            uint8_t* base = nullptr;
+            size_t total_bytes = 0;
+            uint8_t* tier_ptr = nullptr;
+            uint32_t* freq_ptr = nullptr;
+            size_t count = 0;
+#if defined(_WIN32)
+            HANDLE hMap = nullptr;
+#endif
+            void open(int64_t nl, int64_t nx) {
+                if (nl <= 0 || nx <= 0) return;
+                count = (size_t) nl * (size_t) nx;
+                const size_t freq_off = (32 + count + 3) & ~size_t(3);
+                total_bytes = freq_off + count * sizeof(uint32_t);
+#if defined(_WIN32)
+                const uint32_t pid_v = (uint32_t) GetCurrentProcessId();
+                const std::string shm_name = "Local\\illama_activity_" + std::to_string(pid_v);
+                hMap = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                          (DWORD) ((uint64_t) total_bytes >> 32),
+                                          (DWORD) ((uint64_t) total_bytes & 0xFFFFFFFFu),
+                                          shm_name.c_str());
+                if (!hMap) return;
+                base = (uint8_t*) MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, total_bytes);
+                if (!base) { close(); return; }
+#else
+                return;
+#endif
+                std::memset(base, 0, total_bytes);
+                std::memcpy(base, "ILAC", 4);
+                const uint32_t ver = 1, u_nl = (uint32_t) nl, u_nx = (uint32_t) nx;
+                std::memcpy(base + 4, &ver, 4);
+                std::memcpy(base + 8, &pid_v, 4);
+                std::memcpy(base + 12, &u_nl, 4);
+                std::memcpy(base + 16, &u_nx, 4);
+                tier_ptr = base + 32;
+                freq_ptr = (uint32_t*) (base + freq_off);
+            }
+            void close() {
+#if defined(_WIN32)
+                if (base) { UnmapViewOfFile(base); base = nullptr; }
+                if (hMap) { CloseHandle(hMap); hMap = nullptr; }
+#endif
+                tier_ptr = nullptr; freq_ptr = nullptr;
+            }
+            ~NativeActivityMmap() { close(); }
+        } activity_mmap;
+        if (!(std::getenv("ILLAMA_ACTIVITY_SHM") && std::getenv("ILLAMA_ACTIVITY_SHM")[0] == '0')) {
+            activity_mmap.open(g.n_layers, g.n_expert);
+            drive.d.activity_freq = activity_mmap.freq_ptr;
+        }
+        auto sync_activity_tiers = [&]() noexcept {
+            if (!activity_mmap.tier_ptr) return;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    const size_t id = (size_t) (l * g.n_expert + e);
+                    bool is_peer = false;
+                    for (int j = 0; j < 3; ++j)
+                        if (o.expert_cache_remote[(size_t) j] > 0 && remote_experts[(size_t) j].holds(l, (int32_t) e)) is_peer = true;
+                    const bool is_gpu = id < host_res.size() && host_res[id] >= 0;
+                    const bool is_ram = o.mmap_experts ? src.has_resident(l, e) : true;
+                    uint8_t code = 2; // SSD
+                    if (is_peer) code = 3;
+                    else if (is_gpu) code = 0;
+                    else if (is_ram) code = 1;
+                    activity_mmap.tier_ptr[id] = code;
+                }
+            }
+        };
+        sync_activity_tiers();
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = illama::kernels::cpu::expert_layout();
@@ -9053,6 +9254,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (float& v : drive.d.usage) v *= o.adapt_decay;
+            sync_activity_tiers();
             return true;
         };
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
@@ -9840,6 +10042,7 @@ int main(int argc, char** argv) {
                 if(ple_table.is_open()) { Row r;r.kind="engram";r.part="row cache";r.gpu=0;
                     r.ram=(int64_t)ple_table.cache_bytes();rows.push_back(r); }
                 illama::placement::emit(rows,"qwen-native");
+                sync_activity_tiers();
             } catch(...) {}
         };
         report_placement();
@@ -13019,8 +13222,8 @@ int main(int argc, char** argv) {
             if (req_mask)
                 std::fprintf(stderr, "illama grammar: schema baseline uses one token per window; speculative acceptance is off, MTP state maintenance remains\n");
             while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp && !req_mask ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
-                if (!req_mask && use_mtp && req_spec_min_p > 0.0) {
+                int T = (use_mtp || use_dflash) && !req_mask ? S_mtp : 1;   // no --mtp/--dflash: one token a round unless a lookup draft fires
+                if (!req_mask && (use_mtp || use_dflash) && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
@@ -13034,7 +13237,7 @@ int main(int argc, char** argv) {
                 if (!req_mask && o.suffix_draft > 0 && !first_window) {
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                    if (k > 0 && (!(use_mtp || use_dflash) || sbuf[0] == drafts[0])) {
                         const illama::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
@@ -13253,8 +13456,31 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                bool drafted = true;
+                if (use_mtp && !eos && produced_n < max_new) {
+                    drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                }
+#ifdef ILLAMA_WITH_LLAMA
+                else if (use_dflash && !eos && produced_n < max_new) {
+                    if (p != dflash_ctx_pos) {
+                        dflash.reset();
+                        dflash_ctx_pos = p;
+                    }
+                    drafted = dflash.inject(ver.dflash_features(), a + 1, err);
+                    if (drafted) {
+                        dflash_ctx_pos += a + 1;
+                        const int nd = dflash.draft(outv[(size_t) a], S_mtp - 1, drafts.data(), dprob.data(), err);
+                        if (nd < 0) {
+                            drafted = false;
+                        } else {
+                            for (int di = nd; di < S_mtp - 1; ++di) {
+                                drafts[(size_t) di] = outv[(size_t) a];
+                                dprob[(size_t) di] = 0.0f;
+                            }
+                        }
+                    }
+                }
+#endif
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -14078,6 +14304,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         const bool use_mtp = !o.mtp.empty();
+#ifdef ILLAMA_WITH_LLAMA
+        const bool use_dflash = dflash.loaded();
+#else
+        const bool use_dflash = false;
+#endif
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             std::fprintf(stderr, "illama generate: %s\n", err.c_str());
             return 1;

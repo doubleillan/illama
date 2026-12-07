@@ -458,3 +458,406 @@ void ggml_cuda_op_dsv41_hc_mixes(ggml_backend_cuda_context & ctx, ggml_tensor * 
                                                    (const float *) base->data, (float *) dst->data, hc, nt, eps);
     CUDA_CHECK(cudaGetLastError());
 }
+
+
+// ---- QSA sparse attention mask builder (fuses ~25 ops/layer into 1 CUDA kernel, CUDA Graph compatible)
+static constexpr uintptr_t QSA_BUILD_MASK_MAGIC = (uintptr_t) 0x5153414D534B3031ULL;
+
+template <typename T>
+static __device__ __forceinline__ T qsa_neginf_val();
+
+template <>
+__device__ __forceinline__ float qsa_neginf_val<float>() {
+    return -INFINITY;
+}
+
+template <>
+__device__ __forceinline__ half qsa_neginf_val<half>() {
+    return __float2half(-INFINITY);
+}
+
+template <typename T>
+static __device__ __forceinline__ uint4 qsa_neginf_vec4();
+
+template <>
+__device__ __forceinline__ uint4 qsa_neginf_vec4<float>() {
+    return make_uint4(0xFF800000u, 0xFF800000u, 0xFF800000u, 0xFF800000u);
+}
+
+template <>
+__device__ __forceinline__ uint4 qsa_neginf_vec4<half>() {
+    return make_uint4(0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u, 0xFC00FC00u);
+}
+
+template <typename T>
+static __global__ void qsa_fill_neginf_vec_kernel(T * __restrict__ dst, int64_t total_elems) {
+    constexpr int64_t VEC_N = sizeof(uint4) / sizeof(T);
+    const int64_t n_vec = total_elems / VEC_N;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const uint4 fill_v = qsa_neginf_vec4<T>();
+    uint4 * __restrict__ dst_v = (uint4 *) dst;
+
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n_vec; i += stride) {
+        dst_v[i] = fill_v;
+    }
+
+    const int64_t tail_start = n_vec * VEC_N;
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (tail_start + tid < total_elems) {
+        dst[tail_start + tid] = qsa_neginf_val<T>();
+    }
+}
+
+template <typename T, bool do_fill>
+static __global__ void qsa_build_mask_kernel(
+        const float * __restrict__ score,
+        const int32_t * __restrict__ top_k,
+        const int32_t * __restrict__ pool_idxs,
+        const int32_t * __restrict__ tail_idxs,
+        const T * __restrict__ kq_mask,
+        T * __restrict__ dst,
+        int64_t n_kv,
+        int64_t n_pool,
+        int64_t n_top_pool,
+        int64_t kpool,
+        int64_t n_tail,
+        int64_t n_tokens) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= n_tokens) {
+        return;
+    }
+
+    T * dst_row = dst + t * n_kv;
+    const T * kq_row = kq_mask + t * n_kv;
+
+    if constexpr (do_fill) {
+        const T neginf = qsa_neginf_val<T>();
+        for (int64_t c = threadIdx.x; c < n_kv; c += blockDim.x) {
+            dst_row[c] = neginf;
+        }
+        __syncthreads();
+    }
+
+    const float * score_row = score + t * n_pool;
+    const int32_t * topk_row = top_k + t * n_top_pool;
+    const int64_t n_pool_cells = n_top_pool * kpool;
+
+    for (int64_t idx = threadIdx.x; idx < n_pool_cells; idx += blockDim.x) {
+        const int64_t p_slot = idx / kpool;
+        const int64_t j      = idx - p_slot * kpool;
+        const int32_t pool_id = topk_row[p_slot];
+        if (pool_id >= 0 && pool_id < n_pool && score_row[pool_id] >= 0.0f) {
+            const int32_t cell = pool_idxs[(int64_t) pool_id * kpool + j];
+            if (cell >= 0 && cell < n_kv) {
+                dst_row[cell] = kq_row[cell];
+            }
+        }
+    }
+
+    const int32_t * tail_row = tail_idxs + t * n_tail;
+    for (int64_t j = threadIdx.x; j < n_tail; j += blockDim.x) {
+        const int32_t cell = tail_row[j];
+        if (cell >= 0 && cell < n_kv) {
+            dst_row[cell] = kq_row[cell];
+        }
+    }
+}
+
+bool ggml_cuda_qsa_build_mask_supports(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    struct ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    if ((uintptr_t) params.userdata != QSA_BUILD_MASK_MAGIC) {
+        return false;
+    }
+    if (!op->src[0] || !op->src[1] || !op->src[2] || !op->src[3] || !op->src[4]) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (op->src[4]->type != op->type) {
+        return false;
+    }
+    return ggml_is_contiguous(op->src[0]) &&
+           ggml_is_contiguous(op->src[1]) &&
+           ggml_is_contiguous(op->src[2]) &&
+           ggml_is_contiguous(op->src[3]) &&
+           ggml_is_contiguous(op->src[4]) &&
+           ggml_is_contiguous(op);
+}
+
+bool ggml_cuda_qsa_build_mask_compute(ggml_tensor * dst, cudaStream_t stream) {
+    if (!ggml_cuda_qsa_build_mask_supports(dst)) {
+        return false;
+    }
+    const ggml_tensor * score     = dst->src[0];
+    const ggml_tensor * top_k     = dst->src[1];
+    const ggml_tensor * pool_idxs = dst->src[2];
+    const ggml_tensor * tail_idxs = dst->src[3];
+    const ggml_tensor * kq_mask   = dst->src[4];
+
+    const int64_t n_kv       = dst->ne[0];
+    const int64_t n_tokens   = dst->ne[1] * dst->ne[2] * dst->ne[3];
+    const int64_t n_pool     = score->ne[0];
+    const int64_t n_top_pool = top_k->ne[0];
+    const int64_t kpool      = pool_idxs->ne[0];
+    const int64_t n_tail     = tail_idxs->ne[0];
+
+    if (n_tokens <= 0 || n_kv <= 0) {
+        return true;
+    }
+
+    const dim3 grid_dims((unsigned int) n_tokens, 1, 1);
+    const dim3 block_dims(256, 1, 1);
+    const int64_t total_elems = n_kv * n_tokens;
+    const bool use_vec_fill = (n_kv > 4096) && (((uintptr_t) dst->data & 15u) == 0);
+
+    if (dst->type == GGML_TYPE_F16) {
+        if (use_vec_fill) {
+            const int64_t n_vec = (total_elems + 7) / 8;
+            const int64_t fill_blocks = std::min<int64_t>((n_vec + 255) / 256, 512);
+            qsa_fill_neginf_vec_kernel<half><<<(unsigned int) fill_blocks, 256, 0, stream>>>(
+                (half *) dst->data, total_elems);
+            qsa_build_mask_kernel<half, false><<<grid_dims, block_dims, 0, stream>>>(
+                (const float *) score->data,
+                (const int32_t *) top_k->data,
+                (const int32_t *) pool_idxs->data,
+                (const int32_t *) tail_idxs->data,
+                (const half *) kq_mask->data,
+                (half *) dst->data,
+                n_kv, n_pool, n_top_pool, kpool, n_tail, n_tokens);
+        } else {
+            qsa_build_mask_kernel<half, true><<<grid_dims, block_dims, 0, stream>>>(
+                (const float *) score->data,
+                (const int32_t *) top_k->data,
+                (const int32_t *) pool_idxs->data,
+                (const int32_t *) tail_idxs->data,
+                (const half *) kq_mask->data,
+                (half *) dst->data,
+                n_kv, n_pool, n_top_pool, kpool, n_tail, n_tokens);
+        }
+    } else {
+        if (use_vec_fill) {
+            const int64_t n_vec = (total_elems + 3) / 4;
+            const int64_t fill_blocks = std::min<int64_t>((n_vec + 255) / 256, 512);
+            qsa_fill_neginf_vec_kernel<float><<<(unsigned int) fill_blocks, 256, 0, stream>>>(
+                (float *) dst->data, total_elems);
+            qsa_build_mask_kernel<float, false><<<grid_dims, block_dims, 0, stream>>>(
+                (const float *) score->data,
+                (const int32_t *) top_k->data,
+                (const int32_t *) pool_idxs->data,
+                (const int32_t *) tail_idxs->data,
+                (const float *) kq_mask->data,
+                (float *) dst->data,
+                n_kv, n_pool, n_top_pool, kpool, n_tail, n_tokens);
+        } else {
+            qsa_build_mask_kernel<float, true><<<grid_dims, block_dims, 0, stream>>>(
+                (const float *) score->data,
+                (const int32_t *) top_k->data,
+                (const int32_t *) pool_idxs->data,
+                (const int32_t *) tail_idxs->data,
+                (const float *) kq_mask->data,
+                (float *) dst->data,
+                n_kv, n_pool, n_top_pool, kpool, n_tail, n_tokens);
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+
+// ---- GDN rms_norm_gated_sigmoid: fuses RMS_NORM + MUL(w) + SIGMOID(gate) + MUL into 1 CUDA kernel (CUDA Graph compatible)
+static constexpr uintptr_t RMS_NORM_GATED_MAGIC = (uintptr_t) 0x524D534741544531ULL;
+
+static __global__ void rms_norm_gated_sigmoid_f32_kernel(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        const float * __restrict__ gate,
+        float * __restrict__ dst,
+        int64_t ne0,
+        int64_t ne1,
+        int64_t ne2,
+        int64_t w_ne1,
+        int64_t g_s1,
+        int64_t g_s2,
+        int64_t g_s3,
+        int64_t n_rows,
+        float   eps) {
+    const int64_t row = (int64_t) blockIdx.x;
+    if (row >= n_rows) {
+        return;
+    }
+
+    const int lane = threadIdx.x;
+    const float * x_row = x + row * ne0;
+    const int64_t i1 = row % ne1;
+    const int64_t t23 = row / ne1;
+    const int64_t i2 = t23 % ne2;
+    const int64_t i3 = t23 / ne2;
+    const float * g_row = gate + i1 * g_s1 + i2 * g_s2 + i3 * g_s3;
+    float * d_row = dst + row * ne0;
+
+    float sum_sq = 0.0f;
+    for (int64_t i = lane; i < ne0; i += 32) {
+        const float v = x_row[i];
+        sum_sq += v * v;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset);
+    }
+
+    const float scale = rsqrtf(sum_sq / (float) ne0 + eps);
+    const int64_t w_row_idx = (w_ne1 > 1) ? i1 : 0;
+    const float * w_row = w + w_row_idx * ne0;
+
+    for (int64_t i = lane; i < ne0; i += 32) {
+        const float normed = x_row[i] * scale * w_row[i];
+        const float sig    = 1.0f / (1.0f + expf(-g_row[i]));
+        d_row[i] = normed * sig;
+    }
+}
+
+bool ggml_cuda_rms_norm_gated_supports(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM) {
+        return false;
+    }
+    struct ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    if ((uintptr_t) params.userdata != RMS_NORM_GATED_MAGIC) {
+        return false;
+    }
+    if (!op->src[0] || !op->src[1] || !op->src[2]) {
+        return false;
+    }
+    if (op->type != GGML_TYPE_F32 ||
+        op->src[0]->type != GGML_TYPE_F32 ||
+        op->src[1]->type != GGML_TYPE_F32 ||
+        op->src[2]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(op->src[0], op->src[2]) || op->src[1]->ne[0] != op->src[0]->ne[0]) {
+        return false;
+    }
+    return ggml_is_contiguous(op->src[0]) &&
+           ggml_is_contiguous(op->src[1]) &&
+           op->src[2]->nb[0] == sizeof(float) &&
+           ggml_is_contiguous(op);
+}
+
+bool ggml_cuda_rms_norm_gated_compute(ggml_tensor * dst, cudaStream_t stream) {
+    if (!ggml_cuda_rms_norm_gated_supports(dst)) {
+        return false;
+    }
+    const ggml_tensor * x    = dst->src[0];
+    const ggml_tensor * w    = dst->src[1];
+    const ggml_tensor * gate = dst->src[2];
+
+    const int64_t ne0    = x->ne[0];
+    const int64_t ne1    = x->ne[1];
+    const int64_t ne2    = x->ne[2];
+    const int64_t w_ne1  = w->ne[1];
+    const int64_t g_s1   = (int64_t) (gate->nb[1] / sizeof(float));
+    const int64_t g_s2   = (int64_t) (gate->nb[2] / sizeof(float));
+    const int64_t g_s3   = (int64_t) (gate->nb[3] / sizeof(float));
+    const int64_t n_rows = ggml_nrows(x);
+    const float   eps    = ggml_get_op_params_f32(dst, 15);
+
+    if (n_rows <= 0 || ne0 <= 0) {
+        return true;
+    }
+
+    const dim3 grid_dims((unsigned int) n_rows, 1, 1);
+    const dim3 block_dims(32, 1, 1);
+    rms_norm_gated_sigmoid_f32_kernel<<<grid_dims, block_dims, 0, stream>>>(
+        (const float *) x->data,
+        (const float *) w->data,
+        (const float *) gate->data,
+        (float *) dst->data,
+        ne0, ne1, ne2, w_ne1, g_s1, g_s2, g_s3, n_rows, eps);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+// ---- GDN ba split + beta sigmoid / alpha softplus gate (eliminates 4 kernels per GDN layer)
+static constexpr uintptr_t GDN_BETA_SIGMOID_MAGIC = (uintptr_t) 0x47444E4245544131ULL;
+static constexpr uintptr_t GDN_ALPHA_GATE_MAGIC   = (uintptr_t) 0x47444E414C504831ULL;
+
+static __global__ void gdn_beta_sigmoid_f32_kernel(
+        const float * __restrict__ ba,
+        float * __restrict__ dst,
+        int64_t n_heads,
+        int64_t ba_s1,
+        int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t h = i % n_heads;
+    const int64_t t = i / n_heads;
+    const float v = ba[t * ba_s1 + h];
+    dst[i] = 1.0f / (1.0f + expf(-v));
+}
+
+static __global__ void gdn_alpha_gate_f32_kernel(
+        const float * __restrict__ ba,
+        const float * __restrict__ ssm_dt,
+        const float * __restrict__ ssm_a,
+        float * __restrict__ dst,
+        int64_t n_heads,
+        int64_t ba_s1,
+        int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int64_t h = i % n_heads;
+    const int64_t t = i / n_heads;
+    const float x = ba[t * ba_s1 + n_heads + h] + ssm_dt[h];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    dst[i] = sp * ssm_a[h];
+}
+
+bool ggml_cuda_gdn_ba_supports(const ggml_tensor * op) {
+    if (!op || op->op != GGML_OP_CUSTOM || op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+    struct ggml_custom_op_params params;
+    memcpy(&params, op->op_params, sizeof(params));
+    const uintptr_t magic = (uintptr_t) params.userdata;
+    if (magic == GDN_BETA_SIGMOID_MAGIC) {
+        return op->src[0] && op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float);
+    }
+    if (magic == GDN_ALPHA_GATE_MAGIC) {
+        return op->src[0] && op->src[1] && op->src[2] &&
+               op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+               op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
+               op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]);
+    }
+    return false;
+}
+
+bool ggml_cuda_gdn_ba_compute(ggml_tensor * dst, cudaStream_t stream) {
+    if (!ggml_cuda_gdn_ba_supports(dst)) {
+        return false;
+    }
+    struct ggml_custom_op_params params;
+    memcpy(&params, dst->op_params, sizeof(params));
+    const uintptr_t magic = (uintptr_t) params.userdata;
+    const ggml_tensor * ba = dst->src[0];
+    const int64_t n_heads = dst->ne[1];
+    const int64_t ba_s1   = (int64_t) (ba->nb[1] / sizeof(float));
+    const int64_t total   = ggml_nelements(dst);
+    if (total <= 0) return true;
+    const int block = 128;
+    const int grid  = (int) ((total + block - 1) / block);
+    if (magic == GDN_BETA_SIGMOID_MAGIC) {
+        gdn_beta_sigmoid_f32_kernel<<<grid, block, 0, stream>>>(
+            (const float *) ba->data, (float *) dst->data, n_heads, ba_s1, total);
+    } else {
+        gdn_alpha_gate_f32_kernel<<<grid, block, 0, stream>>>(
+            (const float *) ba->data, (const float *) dst->src[1]->data,
+            (const float *) dst->src[2]->data, (float *) dst->data, n_heads, ba_s1, total);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}

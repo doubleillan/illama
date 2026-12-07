@@ -635,9 +635,36 @@ struct llama_mmap::impl {
         }
     }
 
+    static void align_range(size_t * first, size_t * last, size_t page_size) {
+        size_t offset_in_page = *first & (page_size - 1);
+        size_t offset_to_page = offset_in_page == 0 ? 0 : page_size - offset_in_page;
+        *first += offset_to_page;
+
+        *last = *last & ~(page_size - 1);
+
+        if (*last <= *first) {
+            *last = *first;
+        }
+    }
+
     void unmap_fragment(size_t first, size_t last) {
-        GGML_UNUSED(first);
-        GGML_UNUSED(last);
+        if (!addr || last <= first) {
+            return;
+        }
+        if (last > size) {
+            last = size;
+        }
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        align_range(&first, &last, si.dwPageSize);
+        const size_t len = last - first;
+        if (len == 0) {
+            return;
+        }
+        // Windows cannot partially UnmapViewOfFile, but VirtualUnlock on unlocked
+        // pages removes them from the process working set (moving them to the OS
+        // standby list) without invalidating the view.
+        VirtualUnlock((uint8_t *) addr + first, len);
     }
 
     ~impl() {

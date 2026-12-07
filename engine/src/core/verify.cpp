@@ -545,6 +545,8 @@ Verifier::~Verifier() {
         if (e) cudaEventDestroy(e);
     if (arena_) cudaFree(arena_);
     if (hcount_d_) cudaFree(hcount_d_);
+    if (dflash_d_) cudaFree(dflash_d_);
+    if (dflash_h_) cudaFreeHost(dflash_h_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_};
     for (void* h : hosts)
@@ -573,6 +575,28 @@ bool Verifier::set_token_mask(const std::vector<uint32_t>& words, int rows, std:
     }
     token_mask_host_ = words;
     token_mask_rows_ = rows;
+    return true;
+}
+
+bool Verifier::set_dflash_layers(const std::vector<int>& layers, std::string& err) {
+    if (next_ && !next_->set_dflash_layers(layers, err)) return false;
+    const OnDevice on_device(device_);
+    dflash_layers_ = layers;
+    if (layers.empty()) {
+        return true;
+    }
+    const size_t bytes = (size_t) max_t_ * layers.size() * (size_t) g_->n_embd * sizeof(float);
+    if (bytes > dflash_bytes_) {
+        if (dflash_d_) { cudaFree(dflash_d_); dflash_d_ = nullptr; }
+        if (dflash_h_) { cudaFreeHost(dflash_h_); dflash_h_ = nullptr; }
+        dflash_bytes_ = 0;
+        if (cudaMalloc((void**) &dflash_d_, bytes) != cudaSuccess ||
+            cudaHostAlloc((void**) &dflash_h_, bytes, cudaHostAllocDefault) != cudaSuccess) {
+            err = "cannot allocate DFlash capture buffers";
+            return false;
+        }
+        dflash_bytes_ = bytes;
+    }
     return true;
 }
 
@@ -1112,7 +1136,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     else
                         for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
                     native_ple_postops_batch_snap(xn_ + (size_t) tb * HC * N, Rt(tb), z_ + (size_t) tb * N, ss.ple.hist,
-                                                  ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs);
+                                                  ss.ple.w, qn, gated, pgate, n, hist_snap_ + (size_t) tb * HS, cs, (int) N);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE (window): ") + e.what();
                     return false;
@@ -1163,6 +1187,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (ILLAMA_QFUSE)
+        if (dflash_d_ != nullptr && !dflash_layers_.empty()) {
+            const int64_t K_df = (int64_t) dflash_layers_.size();
+            for (int64_t k = 0; k < K_df; ++k) {
+                if (dflash_layers_[(size_t) k] == (int) l) {
+                    hc_mean_reduce(Rt(tb), dflash_d_ + (size_t) tb * (size_t) K_df * (size_t) N + (size_t) k * (size_t) N,
+                                   N, HC, K_df * N, n, cs);
+                    break;
+                }
+            }
+        }
         {   // measurement only: ILLAMA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("ILLAMA_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -2672,6 +2706,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         else sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
+            return false;
+        }
+    }
+    if (dflash_d_ != nullptr && !dflash_layers_.empty() && le_ >= g_->n_layers) {
+        const size_t bytes = (size_t) T * dflash_layers_.size() * (size_t) g_->n_embd * sizeof(float);
+        if (cudaMemcpyAsync(dflash_h_, dflash_d_, bytes, cudaMemcpyDeviceToHost, cs_) != cudaSuccess ||
+            cudaStreamSynchronize(cs_) != cudaSuccess) {
+            err = "verify: DFlash hidden-state copy failed";
             return false;
         }
     }

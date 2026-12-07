@@ -38,6 +38,7 @@
 #include "moe_geometry.hpp"
 
 #if defined(ILLAMA_MOE_CUDA)
+#include "ggml-cuda.h"
 #include "illama/core/expert_cache.hpp"
 #include "illama/core/pinned.hpp"
 #include "illama/kernels/iq_kernels.hpp"
@@ -144,9 +145,37 @@ struct Arena {
     int64_t n_layers = 0, n_experts = 0;
     bool from_ranked = false;           ///< built from a routing profile (not just index order)
     double seconds = 0.0;               ///< how long the fill took (the startup report wants this number)
+    std::vector<void*> extra_pinned;    ///< on-demand pinned UVA slots allocated during manual expert moves
 
-    bool active() const { return base != nullptr || (owner && owner->segmented); }
-    bool is_segmented() const { return owner && owner->segmented; }
+    bool active() const { return base != nullptr || (owner && owner->segmented) || !extra_pinned.empty(); }
+    bool is_segmented() const { return (owner && owner->segmented) || !extra_pinned.empty(); }
+#if defined(ILLAMA_MOE_CUDA)
+    int32_t alloc_extra_slot(int64_t need, int64_t NL, int64_t NX) {
+        if (need <= 0 || NL <= 0 || NX <= 0) return -1;
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, (size_t) need, cudaHostAllocMapped) != cudaSuccess || !p) {
+            (void) cudaGetLastError();
+            return -1;
+        }
+        if (n_layers <= 0 || n_experts <= 0) { n_layers = NL; n_experts = NX; }
+        if (slot_of.empty()) slot_of.assign((size_t) (n_layers * n_experts), -1);
+        if (off.empty()) off.push_back(0);
+        if (slot_ptrs.empty() && used > 0 && base) {
+            slot_ptrs.resize((size_t) used);
+            for (int64_t i = 0; i < used; ++i) slot_ptrs[(size_t) i] = (uint8_t*) base + (size_t) off[(size_t) i];
+        }
+        const bool was_empty = (used == 0);
+        extra_pinned.push_back(p);
+        slot_ptrs.push_back((uint8_t*) p);
+        off.push_back(off.back() + (uint64_t) need);
+        const int32_t slot = (int32_t) used;
+        ++used;
+        bytes += (uint64_t) need;
+        built = true;
+        if (was_empty) pinned = true;
+        return slot;
+    }
+#endif
     uint8_t* slot_ptr(int64_t slot) const {
         if (slot < 0 || slot >= used) return nullptr;
         if (!slot_ptrs.empty()) return slot_ptrs[(size_t) slot];
@@ -162,6 +191,12 @@ struct Arena {
     }
     void close() {
         owner.reset();
+#if defined(ILLAMA_MOE_CUDA)
+        for (void* p : extra_pinned) {
+            if (p) cudaFreeHost(p);
+        }
+        extra_pinned.clear();
+#endif
 #ifndef _WIN32
         if (own_map) {
             if (own_reg) cudaHostUnregister(own_map);
@@ -387,6 +422,16 @@ struct Gpu {
     uint8_t* h_cpu_promo = nullptr;    ///< run(): pinned bounce for CPU-computed expert promotion to VRAM
     void *d_x = nullptr, *d_xq = nullptr, *d_parts = nullptr, *d_grp_ptr = nullptr, *d_grp_start = nullptr,
          *d_ngroups = nullptr, *d_ent_dst = nullptr, *d_ent_tok = nullptr, *d_scratch = nullptr, *d_stage = nullptr;
+    size_t d_xq_bytes = 0, d_scratch_bytes = 0;
+    uint64_t* d_exp_ptr = nullptr;      ///< [n_layers * n_experts] device slot pointers for zero-sync GPU direct path
+    uint32_t* d_recent_freq = nullptr;  ///< [n_layers * n_experts] device routing call counters (CUDA Graph safe)
+    mutable cudaStream_t s_telemetry = nullptr;  ///< non-blocking DMA stream for live UI telemetry (never stalls compute)
+    mutable cudaEvent_t ev_telemetry = nullptr;
+    mutable bool telemetry_in_flight = false;
+    mutable uint32_t* h_recent_freq = nullptr;   ///< pinned host bounce for s_telemetry
+    mutable size_t h_recent_freq_cap = 0;
+    mutable std::vector<uint32_t> h_recent_last;
+    std::vector<uint8_t> all_vram;      ///< [n_layers] 1 when every expert of layer l is VRAM-resident (CUDA Graph safe)
     cudaEvent_t ev[4] = {};
     void* d_pf = nullptr;         ///< kMaxPf staging slots, one expert blob each
     cudaStream_t s_pf = nullptr;  ///< the prefetch stream (never the main one: the DMAs run under the dense work)
@@ -492,7 +537,7 @@ struct Gpu {
         for (cudaGraphExec_t g : tier_g)
             if (g) cudaGraphExecDestroy(g);
         void* bufs[] = {d_x, d_xq, d_parts, d_grp_ptr, d_grp_start, d_ngroups, d_ent_dst, d_ent_tok, d_scratch,
-                        d_stage, d_pf, d_meta};
+                        d_stage, d_pf, d_meta, d_exp_ptr, d_recent_freq};
         if (h_meta) cudaFreeHost(h_meta);
         if (h_fstage) cudaFreeHost(h_fstage);
         if (h_cpu_promo) cudaFreeHost(h_cpu_promo);
@@ -509,6 +554,9 @@ struct Gpu {
         if (h_dummy) cudaFreeHost(h_dummy);
         if (h_x) cudaFreeHost(h_x);
         if (h_parts) cudaFreeHost(h_parts);
+        if (h_recent_freq) cudaFreeHost(h_recent_freq);
+        if (ev_telemetry) cudaEventDestroy(ev_telemetry);
+        if (s_telemetry) cudaStreamDestroy(s_telemetry);
         for (void* p : {c_x, c_xq, c_parts, c_scratch, c_ptr, c_start, c_ng, c_dst, c_tokv, c_stage[0], c_stage[1], c_w, c_out})
             if (p) cudaFree(p);
         // Readers and queued copies must finish before their host storage goes away.
@@ -1984,14 +2032,20 @@ bool IllamaMoeTier::init(const MoeMoeGeom& geom, MoeBlobSource* blobs, const Moe
         err = "q8_1 layout is not per-column contiguous";
         return false;
     }
-    ck(cudaMalloc(&gp.d_xq, (size_t) kMaxTok * xq_col), "d_xq");
+    const size_t xq_col_pad = (size_t) ((geom.n_embd + 511) & ~511) / 32 * 36;
+    gp.d_xq_bytes = (size_t) kMaxTok * std::max(xq_col, xq_col_pad);
+    ck(cudaMalloc(&gp.d_xq, gp.d_xq_bytes), "d_xq");
     ck(cudaMalloc(&gp.d_parts, (size_t) kMaxEnt * H4), "d_parts");
     ck(cudaMalloc(&gp.d_grp_ptr, sizeof(unsigned long long) * kMaxEnt), "d_grp_ptr");
     ck(cudaMalloc(&gp.d_grp_start, sizeof(int32_t) * (kMaxEnt + 1)), "d_grp_start");
     ck(cudaMalloc(&gp.d_ngroups, sizeof(int32_t)), "d_ngroups");
     ck(cudaMalloc(&gp.d_ent_dst, sizeof(int32_t) * kMaxEnt), "d_ent_dst");
     ck(cudaMalloc(&gp.d_ent_tok, sizeof(int32_t) * kMaxEnt), "d_ent_tok");
-    ck(cudaMalloc(&gp.d_scratch, illama::kernels::native_expert_scratch_bytes(kMaxEnt, geom.n_ff)), "d_scratch");
+    const size_t sc_native = illama::kernels::native_expert_scratch_bytes(kMaxEnt, geom.n_ff);
+    const size_t sc_mmvq   = ((((size_t) kMaxEnt * (size_t) geom.n_ff * sizeof(float)) + 255u) & ~(size_t) 255u)
+                           + (size_t) kMaxEnt * (size_t) ((geom.n_ff + 511) & ~511) / 32 * 36;
+    gp.d_scratch_bytes = std::max(sc_native, sc_mmvq);
+    ck(cudaMalloc(&gp.d_scratch, gp.d_scratch_bytes), "d_scratch");
     // ILLAMA_D3_DMA_STREAM=1 (default off): gpu_run_n_ex's PCIe site copies on a stream of their own (Gpu::s_dn), into
     // two banks of staging slots.  ILLAMA_D3_STAGE_SLOTS=N: the d_stage slots (default kMaxParts, 2 * kMaxParts with
     // the stream on); d_stage holds max(kMaxParts, N) blobs, and gpu_run (and the stream-off path) use the first
@@ -2428,6 +2482,62 @@ void IllamaMoeTier::set_cache_enabled(bool on) {
     im_->cfg.no_cache = !on;
 }
 
+#if defined(ILLAMA_MOE_CUDA)
+static void sync_vram_direct_table(MoeMoeImpl& im) {
+    if (!im.gpu || im.cfg.cpu_only) return;
+    Gpu& gp = *im.gpu;
+    const int64_t NL = im.g.n_layers;
+    const int64_t NX = im.g.n_experts;
+    gp.all_vram.assign((size_t) NL, 0);
+    if (!gp.cache || NL <= 0 || NX <= 0 || im.g.per_expert() || im.remote) return;
+    const size_t total = (size_t) (NL * NX);
+    if (!gp.d_exp_ptr) {
+        if (cudaMalloc((void**) &gp.d_exp_ptr, total * sizeof(uint64_t)) != cudaSuccess) {
+            gp.d_exp_ptr = nullptr;
+            return;
+        }
+    }
+    if (!gp.d_recent_freq) {
+        if (cudaMalloc((void**) &gp.d_recent_freq, total * sizeof(uint32_t)) == cudaSuccess) {
+            cudaMemset(gp.d_recent_freq, 0, total * sizeof(uint32_t));
+        } else {
+            gp.d_recent_freq = nullptr;
+        }
+    }
+    std::vector<uint64_t> h_ptrs(total, 0ULL);
+    int64_t uva_ram_mapped = 0;
+    for (int64_t l = 0; l < NL; ++l) {
+        if (!im.g.routed(l)) continue;
+        bool full = true;
+        for (int64_t e = 0; e < NX; ++e) {
+            const int32_t s = gp.cache->slot_of(l, e);
+            if (s >= 0) {
+                h_ptrs[(size_t) (l * NX + e)] = (uint64_t) (uintptr_t) gp.cache->device_slot(s);
+            } else if (gp.arena.pinned) {
+                const uint8_t* hptr = gp.arena.ptr(l, e);
+                void* dptr = nullptr;
+                if (hptr && cudaHostGetDevicePointer(&dptr, (void*) hptr, 0) == cudaSuccess && dptr) {
+                    h_ptrs[(size_t) (l * NX + e)] = (uint64_t) (uintptr_t) dptr;
+                    ++uva_ram_mapped;
+                } else {
+                    if (hptr) (void) cudaGetLastError();
+                    full = false;
+                }
+            } else {
+                full = false;
+            }
+        }
+        gp.all_vram[(size_t) l] = full ? 1 : 0;
+    }
+    if (uva_ram_mapped > 0) {
+        std::fprintf(stderr, "illama_moe: mapped %lld pinned-RAM experts via UVA for CUDA Graph continuity\n",
+                     (long long) uva_ram_mapped);
+        std::fflush(stderr);
+    }
+    cudaMemcpy(gp.d_exp_ptr, h_ptrs.data(), total * sizeof(uint64_t), cudaMemcpyHostToDevice);
+}
+#endif
+
 bool IllamaMoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_t>>& ranked_all, std::string& err) {
     if (im_->cfg.cpu_only) return true;   // a CPU-only tier has neither a cache nor an arena to seed
     struct SeedGuard { bool& value; SeedGuard(bool& v):value(v){value=true;} ~SeedGuard(){value=false;} } guard(im_->seeding);
@@ -2637,7 +2747,9 @@ bool IllamaMoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_
             return false;
         }
         im_->admitted = filled;
-        return finish_seed();
+        const bool ok_seed = finish_seed();
+        if (ok_seed) sync_vram_direct_table(*im_);
+        return ok_seed;
     }
     for (const auto& le : fill_order) {
         if (filled >= want) break;
@@ -2655,7 +2767,9 @@ bool IllamaMoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_
     }
     lru_seed_order(filled);
     im_->admitted = filled;
-    return finish_seed();
+    const bool ok_seed = finish_seed();
+    if (ok_seed) sync_vram_direct_table(*im_);
+    return ok_seed;
 #endif
 }
 
@@ -3891,6 +4005,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
                              lru_dem[i] < 0 ? "-" : ok_a ? "ok" : "BAD", (long long) n_ok, (long long) n_bad);
         }
     }
+    if (n_lru > 0) sync_vram_direct_table(im);
     mark(4);
     float ms = 0;
     // cudaEventElapsedTime on an event that has not yet completed returns cudaErrorNotReady, so these need the
@@ -4241,9 +4356,12 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     auto xmark = [&](int i) { if (xprof) { const double t = now_ms(); xp[i] += t - xt; xt = t; } };
 
     // ---- distinct experts, first-seen order (entries keep their routing index j = t*K + k) ----
+    const int64_t NXF = im.g.n_experts;
+    if (im.recent_freq.empty() && NXF > 0) im.recent_freq.assign((size_t) (im.g.n_layers * NXF), 0);
     int32_t ue[kMaxEnt], ent_u[kMaxEnt];
     int nu = 0;
     for (int j = 0; j < NE; ++j) {
+        if (ids[j] >= 0 && ids[j] < NXF) ++im.recent_freq[(size_t) (layer * NXF + ids[j])];
         int u = -1;
         for (int i = 0; i < nu && u < 0; ++i)
             if (ue[i] == ids[j]) u = i;
@@ -5878,6 +5996,148 @@ bool IllamaMoeTier::run_to_dev(int64_t layer, const int32_t* ids6, const float* 
 #endif
 }
 
+bool IllamaMoeTier::can_cuda_graph(int64_t layer, int nt) const {
+#if defined(ILLAMA_MOE_CUDA)
+    if (!im_->inited || !im_->gpu || im_->cfg.cpu_only || im_->cfg.no_cache) return false;
+    if (nt < 1 || nt > kMaxTok || im_->g.per_expert() || im_->remote) return false;
+    if (layer < 0 || layer >= im_->g.n_layers || !im_->g.routed(layer)) return false;
+    const Gpu& gp = *im_->gpu;
+    return gp.d_exp_ptr != nullptr && !gp.gll.empty() &&
+           (size_t) layer < gp.all_vram.size() && gp.all_vram[(size_t) layer] != 0;
+#else
+    (void) layer; (void) nt;
+    return false;
+#endif
+}
+
+bool IllamaMoeTier::run_cuda_stream(int64_t layer, int nt, const float* dev_x, const int32_t* dev_ids,
+                                    const float* dev_wts, float* dev_out, void* stream) {
+#if defined(ILLAMA_MOE_CUDA)
+    if (!im_->inited || !im_->gpu || im_->cfg.cpu_only || !dev_x || !dev_ids || !dev_wts || !dev_out || nt <= 0)
+        return false;
+    if (!im_->g.routed(layer)) return false;
+    Gpu& gp = *im_->gpu;
+    const int64_t H = im_->g.n_embd;
+    const int64_t K = im_->g.top_k;
+    const int64_t NX = im_->g.n_experts;
+    // Fast path: 100% VRAM-resident uniform layer, single-token decode or DFlash2 verify (1..kMaxTok) -> pure GPU on caller's stream (CUDA Graph safe!)
+    if (can_cuda_graph(layer, nt)) {
+        static const bool use_mmvq = [] {
+            const char* e = std::getenv("ILLAMA_MOE_NO_MMVQ");
+            return !(e && e[0] != '0');
+        }();
+        const auto& GL = (size_t) layer < gp.gll.size() ? gp.gll[(size_t) layer] : gp.gll[0];
+        if (use_mmvq && (GL.up_type < 0 || GL.up_type == GL.gu_type) &&
+            ggml_cuda_moe_ffn_ptrs_supported((ggml_type) GL.gu_type, (ggml_type) GL.d_type)) {
+            if (ggml_cuda_moe_ffn_ptrs(
+                    (ggml_type) GL.gu_type, (ggml_type) GL.d_type,
+                    gp.d_exp_ptr + (size_t) layer * (size_t) NX,
+                    GL.up_off, GL.down_off, GL.tail_off, GL.swiglu_limit,
+                    H, GL.n_ff, (int) K, nt,
+                    dev_x, dev_ids,
+                    gp.d_xq, gp.d_xq_bytes,
+                    gp.d_scratch, gp.d_scratch_bytes,
+                    (float*) gp.d_parts,
+                    gp.d_recent_freq ? gp.d_recent_freq + (size_t) layer * (size_t) NX : nullptr,
+                    stream)) {
+                static bool logged_mmvq = false;
+                if (!logged_mmvq) {
+                    logged_mmvq = true;
+                    std::fprintf(stderr, "illama_moe: active decode kernel = ggml-cuda mmvq_moe_ptr (gu=%d, d=%d, H=%lld, FF=%lld, K=%lld, CUDA Graph nt<=%d)\n",
+                                 GL.gu_type, GL.d_type, (long long) H, (long long) GL.n_ff, (long long) K, kMaxTok);
+                    std::fflush(stderr);
+                }
+                if (nt == 1) {
+                    illama::kernels::decode_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, dev_out, stream);
+                } else {
+                    illama::kernels::weighted_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, nt, dev_out, stream);
+                }
+                return true;
+            }
+        }
+        static const bool is_bw = [] {
+            int dev = 0, maj = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) return false;
+            if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+            return maj >= 10 && !(std::getenv("ILLAMA_NO_BW_NVFP4") && std::getenv("ILLAMA_NO_BW_NVFP4")[0] != '0');
+        }();
+        if (is_bw && GL.gu_type == 40 && (GL.up_type < 0 || GL.up_type == 40) && GL.d_type == 40 &&
+            (GL.n_embd % 64) == 0 && (GL.n_ff % 64) == 0 &&
+            (size_t) H * 2 <= 40960 && (size_t) GL.n_ff * 2 <= 40960) {
+            static bool logged_bw = false;
+            if (!logged_bw) {
+                logged_bw = true;
+                std::fprintf(stderr, "illama_moe: active decode kernel = Blackwell NVFP4 FP16-direct + uint4/uint2 (H=%lld, FF=%lld, K=%lld, CUDA Graph nt<=%d)\n",
+                             (long long) H, (long long) GL.n_ff, (long long) K, kMaxTok);
+                std::fflush(stderr);
+            }
+            illama::kernels::native_expert_nvfp4_bw_f32(
+                GL, gp.d_exp_ptr + (size_t) layer * (size_t) NX, dev_ids,
+                (int) K, (int) NX, dev_x, gp.d_scratch, (float*) gp.d_parts, stream, nt,
+                gp.d_recent_freq ? gp.d_recent_freq + (size_t) layer * (size_t) NX : nullptr);
+            if (nt == 1) {
+                illama::kernels::decode_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, dev_out, stream);
+            } else {
+                illama::kernels::weighted_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, nt, dev_out, stream);
+            }
+            return true;
+        }
+        static bool logged_q8 = false;
+        if (!logged_q8) {
+            logged_q8 = true;
+            std::fprintf(stderr, "illama_moe: active decode kernel = q8_1 grouped (gu=%d, up=%d, d=%d, bw=%d, H=%lld, FF=%lld, CUDA Graph nt<=%d)\n",
+                         GL.gu_type, GL.up_type, GL.d_type, (int) is_bw, (long long) H, (long long) GL.n_ff, kMaxTok);
+            std::fflush(stderr);
+        }
+        const int n_ent = nt * (int) K;
+        const MetaOff o = meta_off(0, n_ent);
+        uint8_t* dm = (uint8_t*) gp.d_meta;
+        illama::kernels::native_quantize_q8_1(dev_x, gp.d_xq, (int) H, nt, stream);
+        illama::kernels::moe_fill_vram_meta(
+            gp.d_exp_ptr + (size_t) layer * (size_t) NX, dev_ids, nt, (int) K, (int) NX,
+            (unsigned long long*) (dm + o.ptr), (int32_t*) (dm + o.st), (int32_t*) (dm + o.ng),
+            (int32_t*) (dm + o.dst), (int32_t*) (dm + o.tok), stream,
+            gp.d_recent_freq ? gp.d_recent_freq + (size_t) layer * (size_t) NX : nullptr);
+        illama::kernels::native_expert_grouped(
+            GL, (const unsigned long long*) (dm + o.ptr), (const int32_t*) (dm + o.st),
+            (const int32_t*) (dm + o.ng), (const int32_t*) (dm + o.dst), (const int32_t*) (dm + o.tok),
+            n_ent, n_ent, gp.d_xq, gp.d_scratch, (float*) gp.d_parts, stream, n_ent);
+        if (nt == 1) {
+            illama::kernels::decode_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, dev_out, stream);
+        } else {
+            illama::kernels::weighted_rows_sum((const float*) gp.d_parts, dev_wts, (int) K, H, nt, dev_out, stream);
+        }
+        return true;
+    }
+    // Hybrid / multi-token path: keep dev_x and dev_out on GPU; copy only small ids/wts off caller's stream.
+    cudaStream_t cs = (cudaStream_t) stream;
+    std::vector<int32_t> h_ids((size_t) nt * (size_t) K);
+    std::vector<float>   h_wts((size_t) nt * (size_t) K);
+    if (cudaMemcpyAsync(h_ids.data(), dev_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaMemcpyAsync(h_wts.data(), dev_wts, h_wts.size() * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaStreamSynchronize(cs) != cudaSuccess) {
+        return false;
+    }
+    if (nt == 1) {
+        const int32_t* p_ids = h_ids.data();
+        const float*   p_wts = h_wts.data();
+        RemoteScope rs(*im_, layer, 1, p_ids, p_wts, nullptr, dev_x, nullptr, dev_out);
+        rebal_count(*im_, layer, p_ids, K);
+        return gpu_run(*im_, layer, p_ids, p_wts, nullptr, dev_x, nullptr, dev_out);
+    }
+    std::vector<float> h_x((size_t) nt * (size_t) H);
+    if (cudaMemcpyAsync(h_x.data(), dev_x, h_x.size() * sizeof(float), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+        cudaStreamSynchronize(cs) != cudaSuccess) {
+        return false;
+    }
+    if (nt <= kMaxMulti) return run_multi_to_dev(layer, nt, h_ids.data(), h_wts.data(), h_x.data(), dev_out);
+    return run_chunk_dev(layer, nt, h_ids.data(), h_wts.data(), h_x.data(), dev_out);
+#else
+    (void) layer; (void) nt; (void) dev_x; (void) dev_ids; (void) dev_wts; (void) dev_out; (void) stream;
+    return false;
+#endif
+}
+
 bool IllamaMoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const float* w, const float* x, float* out) {
     if (!im_->inited || !im_->pool) return false;
     if (!ids || !w || !x || !out || nt < 1 || nt > kMaxTok) return false;
@@ -5959,6 +6219,7 @@ const std::vector<int64_t>& IllamaMoeTier::saliency_count() const { return im_->
 void IllamaMoeTier::release_cache() {
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->gpu || !im_->gpu->cache) return;
+    im_->gpu->all_vram.clear();
     cudaDeviceSynchronize();   // no copy or kernel may still read a slot
     // warm_reseed (ILLAMA_WARM_RESEED=1 = on; OFF by default until it shows an effect): before the slots go, record
     // what held them and when it was last used.  The seed after this release puts those experts back first, so a
@@ -7793,7 +8054,7 @@ bool IllamaMoeTier::set_layer_slot_limits(int64_t layer, const std::array<int32_
         }
         for (int32_t i = 0; i < count; ++i) {
             if (tier == 0) gp.cache->forget(layer, ids[i]);
-            if (gp.arena.base) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + ids[i])] = -1;
+            if (gp.arena.active()) gp.arena.slot_of[(size_t) (layer * im.g.n_experts + ids[i])] = -1;
         }
     };
     im.layer_slot_limits.insert_or_assign(layer, limits);
@@ -7802,6 +8063,7 @@ bool IllamaMoeTier::set_layer_slot_limits(int64_t layer, const std::array<int32_
     im.admitted = std::max<int64_t>(0, im.admitted - drop_vram);
     gp.arena.file_tier += drop_vram + drop_ram;
     im.pf_n = 0;
+    sync_vram_direct_table(im);
     return true;
 #else
     (void) layer; (void) limits;
@@ -7863,35 +8125,19 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         }
     }
 
-    const bool limited = im.layer_slot_limits.contains(layer);
-    auto allows = [&](std::initializer_list<std::pair<int32_t, int>> changes) {
-        if (!limited) return true;
-        const auto counts = layer_slot_counts(im, layer);
-        auto after = counts;
-        for (const auto& [id, tier] : changes) {
-            if (id < 0) continue;
-            --after[expert_tier(im, layer, id)];
-            ++after[tier];
-        }
-        const char* names[] = {"VRAM", "RAM", "SSD"};
-        for (int tier = 0; tier < 3; ++tier) {
-            const auto limit = layer_slot_limit(im, layer, tier);
-            if (after[tier] > std::max<int64_t>(counts[tier], limit)) {
-                err = std::string(names[tier]) + " 슬롯 상한(" + std::to_string(limit) + "개)을 초과합니다.";
-                return false;
-            }
-        }
-        return true;
-    };
+    // Manual expert moves always override user-configured layer slot caps and dynamically adjust them afterward.
+    const bool had_limits = im.layer_slot_limits.contains(layer);
+    const bool limited = false;
+    auto allows = [&](std::initializer_list<std::pair<int32_t, int>>) { return true; };
     auto arena_slot_of = [&](int32_t e) -> int32_t {
-        return gp.arena.base && !gp.arena.slot_of.empty() ? gp.arena.slot_of[(size_t) (layer * NX + e)] : -1;
+        return gp.arena.active() && !gp.arena.slot_of.empty() ? gp.arena.slot_of[(size_t) (layer * NX + e)] : -1;
     };
     auto arena_slot_size = [&](int32_t s) -> int64_t {
         if (s < 0 || (size_t) (s + 1) >= gp.arena.off.size()) return 0;
         return (int64_t) (gp.arena.off[(size_t) s + 1] - gp.arena.off[(size_t) s]);
     };
     auto find_free_arena_slot = [&](int64_t need) -> int32_t {
-        if (!gp.arena.base || gp.arena.used <= 0) return -1;
+        if (!gp.arena.active() || gp.arena.used <= 0) return -1;
         std::vector<uint8_t> taken((size_t) gp.arena.used, 0);
         for (int32_t s : gp.arena.slot_of) {
             if (s >= 0 && s < gp.arena.used) taken[(size_t) s] = 1;
@@ -7927,22 +8173,41 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         }
         return best;
     };
+    auto pick_vram_victim_any = [&](int64_t need) -> std::pair<int64_t, int32_t> {
+        const int32_t same = pick_vram_victim(need);
+        if (same >= 0) return {layer, same};
+        if (!gp.cache) return {-1, -1};
+        int64_t best_l = -1;
+        int32_t best_e = -1;
+        int64_t best_t = INT64_MAX;
+        for (int64_t vl = 0; vl < im.g.n_layers; ++vl) {
+            if (vl == layer || !im.g.routed(vl)) continue;
+            for (int32_t x = 0; x < (int32_t) NX; ++x) {
+                if (gp.cache->slot_of(vl, x) < 0) continue;
+                if (expert_bytes(vl, x) != need) continue;
+                const int64_t t = !im.vlast.empty() ? im.vlast[(size_t) (vl * NX + x)] : (int64_t) (vl * NX + x);
+                if (best_e < 0 || t < best_t) { best_l = vl; best_e = x; best_t = t; }
+            }
+        }
+        return {best_l, best_e};
+    };
     auto find_free_vram_slot = [&](int64_t need) -> int32_t {
-        std::vector<bool> used((size_t) gp.cache->slots());
+        const int64_t ntot = gp.cache->total_slots();
+        std::vector<bool> used((size_t) ntot, false);
         for (int64_t l = 0; l < im.g.n_layers; ++l) {
             for (int64_t e = 0; e < NX; ++e) {
                 const auto slot = gp.cache->slot_of(l, e);
-                if (slot >= 0 && slot < gp.cache->slots()) used[(size_t) slot] = true;
+                if (slot >= 0 && slot < ntot) used[(size_t) slot] = true;
             }
         }
-        for (int32_t slot = 0; slot < gp.cache->slots(); ++slot) {
-            if (!used[(size_t) slot] && gp.cache->slot_offset(slot + 1) - gp.cache->slot_offset(slot) >= (uint64_t) need)
+        for (int32_t slot = 0; slot < (int32_t) ntot; ++slot) {
+            if (!used[(size_t) slot] && gp.cache->slot_capacity(slot) >= need)
                 return slot;
         }
         return -1;
     };
     auto pick_arena_victim = [&](int64_t need, bool prefer_hot) -> int32_t {
-        if (!gp.arena.base || gp.arena.slot_of.empty()) return -1;
+        if (!gp.arena.active() || gp.arena.slot_of.empty()) return -1;
         int32_t best = -1;
         int64_t best_t = prefer_hot ? INT64_MIN : INT64_MAX;
         for (int32_t x = 0; x < (int32_t) NX; ++x) {
@@ -7954,6 +8219,25 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
             if (best < 0 || (prefer_hot ? (t > best_t) : (t < best_t))) { best = x; best_t = t; }
         }
         return best;
+    };
+    auto pick_arena_victim_any = [&](int64_t need) -> std::pair<int64_t, int32_t> {
+        const int32_t same = pick_arena_victim(need, false);
+        if (same >= 0) return {layer, same};
+        if (!gp.arena.active() || gp.arena.slot_of.empty()) return {-1, -1};
+        int64_t best_l = -1;
+        int32_t best_e = -1;
+        int64_t best_t = INT64_MAX;
+        for (int64_t vl = 0; vl < im.g.n_layers; ++vl) {
+            if (vl == layer || !im.g.routed(vl)) continue;
+            for (int32_t x = 0; x < (int32_t) NX; ++x) {
+                if (gp.cache && gp.cache->slot_of(vl, x) >= 0) continue;
+                const int32_t s = gp.arena.slot_of[(size_t) (vl * NX + x)];
+                if (s < 0 || arena_slot_size(s) != need) continue;
+                const int64_t t = !im.last_use.empty() ? im.last_use[(size_t) (vl * NX + x)] : (int64_t) (vl * NX + x);
+                if (best_e < 0 || t < best_t) { best_l = vl; best_e = x; best_t = t; }
+            }
+        }
+        return {best_l, best_e};
     };
     auto pick_file_expert = [&](int64_t need) -> int32_t {
         for (int32_t x = 0; x < (int32_t) NX; ++x) {
@@ -8013,8 +8297,12 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + e)] = im.tick;
                 continue;
             }
-            if (limited && layer_vram_has_room(im, layer)) {
-                const int32_t free = find_free_vram_slot(need);
+            if (!limited || layer_vram_has_room(im, layer)) {
+                int32_t free = find_free_vram_slot(need);
+                if (free < 0) {
+                    // Grow VRAM pool on demand via cudaMalloc (overrides user margin when physical VRAM is available).
+                    free = gp.cache->alloc_extra_slot(need);
+                }
                 if (free >= 0) {
                     if (!allows({{e, 0}})) return false;
                     const uint8_t* src = gp.arena.ptr(layer, e);
@@ -8029,103 +8317,138 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                     if (gp.cache->admit_at(layer, e, free) < 0) { err = "VRAM 슬롯을 할당하지 못했습니다."; return false; }
                     ++im.admitted;
                     if (a_sl >= 0) gp.arena.slot_of[(size_t) (layer * NX + e)] = -1;
-                    else --gp.arena.file_tier;
+                    else gp.arena.file_tier = std::max<int64_t>(0, gp.arena.file_tier - 1);
                     if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + e)] = im.tick;
                     continue;
                 }
             }
-            const int32_t vic = pick_vram_victim(need);
-            if (vic < 0) { err = "VRAM에서 교체할 동일 크기의 슬롯이 부족합니다."; return false; }
-            const int32_t sl = gp.cache->slot_of(layer, vic);
+            const auto [vic_l, vic] = pick_vram_victim_any(need);
+            if (vic < 0 || vic_l < 0) { err = "VRAM에서 교체할 동일 크기의 슬롯이 부족합니다."; return false; }
+            const int32_t sl = gp.cache->slot_of(vic_l, vic);
             if (a_sl >= 0) {
-                // RAM -> VRAM (exclusive swap: demote vic into e's RAM slot)
-                if (!allows({{e, 0}, {vic, 1}})) return false;
+                // RAM -> VRAM (exclusive swap: demote (vic_l, vic) into e's RAM slot)
+                if (vic_l == layer) {
+                    if (!allows({{e, 0}, {vic, 1}})) return false;
+                } else {
+                    if (!allows({{e, 0}})) return false;
+                }
                 uint8_t* a_ptr = gp.arena.slot_ptr(a_sl);
                 if (!read_gpu(sl, (size_t) need) || !write_gpu(sl, a_ptr, (size_t) need)) return false;
                 std::memcpy(a_ptr, old_gpu.data(), (size_t) need);
-                gp.cache->replace(layer, vic, e);
+                if (vic_l == layer) {
+                    gp.cache->replace(layer, vic, e);
+                } else {
+                    gp.cache->forget(vic_l, vic);
+                    if (gp.cache->admit_at(layer, e, sl) < 0) { err = "VRAM 슬롯을 할당하지 못했습니다."; return false; }
+                }
                 gp.arena.slot_of[(size_t) (layer * NX + e)] = -1;
-                gp.arena.slot_of[(size_t) (layer * NX + vic)] = a_sl;
+                gp.arena.slot_of[(size_t) (vic_l * NX + vic)] = a_sl;
                 if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + e)] = im.tick;
-                if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + vic)] = im.tick;
+                if (!im.last_use.empty()) im.last_use[(size_t) (vic_l * NX + vic)] = im.tick;
             } else {
-                // SSD -> VRAM (read e from SSD, demote vic to RAM if possible else SSD)
+                // SSD -> VRAM (read e from SSD, demote (vic_l, vic) to RAM if possible else SSD)
                 if (!read_file(e, need)) return false;
                 int32_t dst_a = find_free_arena_slot(need);
+                int64_t a_vic_l = -1;
                 int32_t a_vic = -1;
                 if (dst_a < 0) {
-                    a_vic = pick_arena_victim(need, false);
-                    if (a_vic >= 0) dst_a = arena_slot_of(a_vic);
+                    std::tie(a_vic_l, a_vic) = pick_arena_victim_any(need);
+                    if (a_vic >= 0 && a_vic_l >= 0) dst_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
                 }
-                if (!allows({{e, 0}, {vic, dst_a >= 0 ? 1 : 2},
-                            {a_vic == vic ? -1 : a_vic, a_vic >= 0 && expert_tier(im, layer, a_vic) == 0 ? 0 : 2}})) return false;
+                if (vic_l == layer) {
+                    const int32_t same_a_vic = (a_vic_l == layer && a_vic != vic) ? a_vic : -1;
+                    if (!allows({{e, 0}, {vic, dst_a >= 0 ? 1 : 2},
+                                {same_a_vic, same_a_vic >= 0 && expert_tier(im, layer, same_a_vic) == 0 ? 0 : 2}})) return false;
+                } else {
+                    if (!allows({{e, 0}})) return false;
+                }
                 if (!read_gpu(sl, (size_t) need) || !write_gpu(sl, tmp.data(), (size_t) need)) return false;
                 if (dst_a >= 0) {
                     uint8_t* a_ptr = gp.arena.slot_ptr(dst_a);
                     std::memcpy(a_ptr, old_gpu.data(), (size_t) need);
-                    if (a_vic >= 0) gp.arena.slot_of[(size_t) (layer * NX + a_vic)] = -1;
-                    assign_arena_slot(vic, dst_a);
-                    if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + vic)] = im.tick;
+                    if (a_vic >= 0 && a_vic_l >= 0) gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)] = -1;
+                    gp.arena.slot_of[(size_t) (vic_l * NX + vic)] = dst_a;
+                    if (im.rebal) {
+                        auto& free = im.rebal->free_slots;
+                        free.erase(std::remove(free.begin(), free.end(), dst_a), free.end());
+                    }
+                    if (!im.last_use.empty()) im.last_use[(size_t) (vic_l * NX + vic)] = im.tick;
                 }
-                gp.cache->replace(layer, vic, e);
+                if (vic_l == layer) {
+                    gp.cache->replace(layer, vic, e);
+                } else {
+                    gp.cache->forget(vic_l, vic);
+                    if (gp.cache->admit_at(layer, e, sl) < 0) { err = "VRAM 슬롯을 할당하지 못했습니다."; return false; }
+                }
                 if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + e)] = im.tick;
             }
         } else if (target_tier == 1) {
-            // Move to RAM arena
-            if (!gp.arena.base || gp.arena.used <= 0) { err = "이 스테이지에 활성 RAM 아레나가 없습니다."; return false; }
+            // Move to RAM arena (dynamically allocate a pinned UVA slot if no free slot exists)
             if (a_sl >= 0 && v_sl < 0) {
                 if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
                 continue;
             }
+            int32_t dst_a = a_sl >= 0 ? a_sl : find_free_arena_slot(need);
+            if (dst_a < 0) {
+                dst_a = gp.arena.alloc_extra_slot(need, im.g.n_layers, NX);
+            }
             if (v_sl >= 0) {
-                if (limited && allows({{e, 1}})) {
-                    const int32_t free = a_sl >= 0 ? a_sl : find_free_arena_slot(need);
-                    if (free >= 0) {
-                        if (a_sl < 0) {
-                            if (!read_gpu(v_sl, (size_t) need)) return false;
-                            auto* dst = gp.arena.slot_ptr(free);
-                            std::memcpy(dst, old_gpu.data(), (size_t) need);
-                            assign_arena_slot(e, free);
-                        }
-                        gp.cache->forget(layer, e);
-                        im.admitted = std::max<int64_t>(0, im.admitted - 1);
-                        if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
-                        continue;
+                if (dst_a >= 0) {
+                    if (a_sl < 0) {
+                        if (!read_gpu(v_sl, (size_t) need)) return false;
+                        std::memcpy(gp.arena.slot_ptr(dst_a), old_gpu.data(), (size_t) need);
+                        assign_arena_slot(e, dst_a);
                     }
+                    gp.cache->forget(layer, e);
+                    im.admitted = std::max<int64_t>(0, im.admitted - 1);
+                    if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
+                    continue;
                 }
-                // VRAM -> RAM (swap with a RAM expert so VRAM slot stays valid and exclusive)
+                // Fallback if host pinned allocation failed: swap with a RAM expert
                 const int32_t r_ex = pick_arena_victim(need, true);
-                if (r_ex < 0) { err = "VRAM과 맞교환할 동일 크기의 RAM 전문가가 없습니다."; return false; }
-                if (!allows({{e, 1}, {r_ex, 0}})) return false;
-                const int32_t r_sl = arena_slot_of(r_ex);
-                uint8_t* r_ptr = gp.arena.slot_ptr(r_sl);
-                if (!read_gpu(v_sl, (size_t) need) || !write_gpu(v_sl, r_ptr, (size_t) need)) return false;
-                std::memcpy(r_ptr, old_gpu.data(), (size_t) need);
-                gp.cache->replace(layer, e, r_ex);
-                gp.arena.slot_of[(size_t) (layer * NX + r_ex)] = -1;
-                gp.arena.slot_of[(size_t) (layer * NX + e)] = r_sl;
-                if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + r_ex)] = im.tick;
-                if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
+                if (r_ex >= 0) {
+                    const int32_t r_sl = arena_slot_of(r_ex);
+                    uint8_t* r_ptr = gp.arena.slot_ptr(r_sl);
+                    if (!read_gpu(v_sl, (size_t) need) || !write_gpu(v_sl, r_ptr, (size_t) need)) return false;
+                    std::memcpy(r_ptr, old_gpu.data(), (size_t) need);
+                    gp.cache->replace(layer, e, r_ex);
+                    gp.arena.slot_of[(size_t) (layer * NX + r_ex)] = -1;
+                    gp.arena.slot_of[(size_t) (layer * NX + e)] = r_sl;
+                    if (!im.vlast.empty()) im.vlast[(size_t) (layer * NX + r_ex)] = im.tick;
+                    if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
+                } else {
+                    const auto [a_vic_l, a_vic] = pick_arena_victim_any(need);
+                    if (a_vic < 0 || a_vic_l < 0) { err = "RAM 슬롯을 확보하지 못했습니다."; return false; }
+                    const int32_t vic_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
+                    if (!read_gpu(v_sl, (size_t) need)) return false;
+                    std::memcpy(gp.arena.slot_ptr(vic_a), old_gpu.data(), (size_t) need);
+                    gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)] = -1;
+                    ++gp.arena.file_tier;
+                    assign_arena_slot(e, vic_a);
+                    gp.cache->forget(layer, e);
+                    im.admitted = std::max<int64_t>(0, im.admitted - 1);
+                    if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
+                }
             } else {
-                // SSD -> RAM (read into full-sized tmp first so mixed-size blobs never overflow arena slot)
-                int32_t dst_a = find_free_arena_slot(need);
+                // SSD -> RAM
+                int64_t a_vic_l = -1;
                 int32_t a_vic = -1;
                 if (dst_a < 0) {
-                    a_vic = pick_arena_victim(need, false);
-                    if (a_vic < 0) { err = "RAM 아레나에 교체할 동일 크기의 슬롯이 없습니다."; return false; }
-                    dst_a = arena_slot_of(a_vic);
+                    std::tie(a_vic_l, a_vic) = pick_arena_victim_any(need);
+                    if (a_vic < 0 || a_vic_l < 0) { err = "RAM 아레나 슬롯을 확보하지 못했습니다."; return false; }
+                    dst_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
                 }
-                if (!allows({{e, 1}, {a_vic, a_vic >= 0 && expert_tier(im, layer, a_vic) == 0 ? 0 : 2}})) return false;
                 uint8_t* a_ptr = gp.arena.slot_ptr(dst_a);
                 if (!read_file(e, need)) return false;
                 std::memcpy(a_ptr, tmp.data(), (size_t) need);
-                if (a_vic >= 0) gp.arena.slot_of[(size_t) (layer * NX + a_vic)] = -1;
+                if (a_vic >= 0 && a_vic_l >= 0) gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)] = -1;
                 assign_arena_slot(e, dst_a);
+                gp.arena.file_tier = std::max<int64_t>(0, gp.arena.file_tier - 1);
                 if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
             }
         } else {
             // Move to SSD / file tier
-            if (limited && allows({{e, 2}})) {
+            if (allows({{e, 2}})) {
                 if (v_sl >= 0) {
                     gp.cache->forget(layer, e);
                     im.admitted = std::max<int64_t>(0, im.admitted - 1);
@@ -8158,6 +8481,14 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
             if (a_sl >= 0) gp.arena.slot_of[(size_t) (layer * NX + e)] = -1;
         }
     }
+    if (had_limits) {
+        const auto after = layer_slot_counts(im, layer);
+        auto& lim = im.layer_slot_limits[layer];
+        for (int t = 0; t < 3; ++t) {
+            if (lim[t] >= 0) lim[t] = after[t];
+        }
+    }
+    sync_vram_direct_table(im);
     return true;
 #endif
 }
@@ -8178,11 +8509,96 @@ bool IllamaMoeTier::lru_cpu_first() const {
 
 std::vector<uint32_t> IllamaMoeTier::recent_frequency(int64_t layer) const {
     const int64_t NX = im_->g.n_experts;
-    if (layer < 0 || layer >= im_->g.n_layers || NX <= 0 || im_->recent_freq.empty()) return {};
+    if (layer < 0 || layer >= im_->g.n_layers || NX <= 0) return {};
     const size_t base = (size_t) (layer * NX);
-    if (base + (size_t) NX > im_->recent_freq.size()) return {};
-    return std::vector<uint32_t>(im_->recent_freq.begin() + (ptrdiff_t) base,
-                                 im_->recent_freq.begin() + (ptrdiff_t) (base + (size_t) NX));
+    std::vector<uint32_t> out((size_t) NX, 0);
+    bool any = false;
+    if (!im_->recent_freq.empty() && base + (size_t) NX <= im_->recent_freq.size()) {
+        for (int64_t e = 0; e < NX; ++e) {
+            const uint32_t v = im_->recent_freq[base + (size_t) e];
+            out[(size_t) e] = v;
+            if (v) any = true;
+        }
+    }
+#if defined(ILLAMA_MOE_CUDA)
+    if (im_->gpu && im_->gpu->d_recent_freq) {
+        std::vector<uint32_t> dev((size_t) NX, 0);
+        if (cudaMemcpy(dev.data(), im_->gpu->d_recent_freq + base, (size_t) NX * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            for (int64_t e = 0; e < NX; ++e) {
+                if (dev[(size_t) e]) {
+                    out[(size_t) e] += dev[(size_t) e];
+                    any = true;
+                }
+            }
+        }
+    }
+#endif
+    return any ? out : std::vector<uint32_t>{};
+}
+
+std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking() const {
+    const int64_t NL = im_->g.n_layers;
+    const int64_t NX = im_->g.n_experts;
+    if (NL <= 0 || NX <= 0) return {};
+    const size_t total = (size_t) NL * (size_t) NX;
+    std::vector<uint32_t> out(total, 0);
+    if (!im_->recent_freq.empty()) {
+        const size_t n = std::min(total, im_->recent_freq.size());
+        for (size_t i = 0; i < n; ++i) out[i] = im_->recent_freq[i];
+    }
+#if defined(ILLAMA_MOE_CUDA)
+    if (im_->gpu && im_->gpu->d_recent_freq) {
+        auto& gp = *im_->gpu;
+        static std::mutex telemetry_mu;
+        std::lock_guard<std::mutex> lk(telemetry_mu);
+        if (im_->cfg.cuda_device >= 0) cudaSetDevice(im_->cfg.cuda_device);
+        if (!gp.s_telemetry) {
+            if (cudaStreamCreateWithFlags(&gp.s_telemetry, cudaStreamNonBlocking) != cudaSuccess) {
+                gp.s_telemetry = nullptr;
+            }
+        }
+        if (!gp.ev_telemetry) {
+            if (cudaEventCreateWithFlags(&gp.ev_telemetry, cudaEventDisableTiming) != cudaSuccess) {
+                gp.ev_telemetry = nullptr;
+            }
+        }
+        if (gp.s_telemetry && (!gp.h_recent_freq || gp.h_recent_freq_cap < total)) {
+            if (gp.telemetry_in_flight) {
+                cudaStreamSynchronize(gp.s_telemetry);
+                gp.telemetry_in_flight = false;
+            }
+            if (gp.h_recent_freq) { cudaFreeHost(gp.h_recent_freq); gp.h_recent_freq = nullptr; gp.h_recent_freq_cap = 0; }
+            if (cudaHostAlloc((void**) &gp.h_recent_freq, total * sizeof(uint32_t), cudaHostAllocDefault) == cudaSuccess) {
+                gp.h_recent_freq_cap = total;
+            } else {
+                gp.h_recent_freq = nullptr;
+                gp.h_recent_freq_cap = 0;
+            }
+        }
+        if (gp.s_telemetry && gp.ev_telemetry && gp.h_recent_freq) {
+            if (gp.telemetry_in_flight && cudaEventQuery(gp.ev_telemetry) == cudaSuccess) {
+                gp.telemetry_in_flight = false;
+                gp.h_recent_last.assign(gp.h_recent_freq, gp.h_recent_freq + total);
+            }
+            if (!gp.telemetry_in_flight) {
+                if (cudaMemcpyAsync(gp.h_recent_freq, gp.d_recent_freq, total * sizeof(uint32_t), cudaMemcpyDeviceToHost, gp.s_telemetry) == cudaSuccess &&
+                    cudaEventRecord(gp.ev_telemetry, gp.s_telemetry) == cudaSuccess) {
+                    gp.telemetry_in_flight = true;
+                    // Flush WDDM batch queue so the independent DMA engine runs immediately.
+                    (void) cudaStreamQuery(gp.s_telemetry);
+                    if (gp.h_recent_last.size() < total && cudaEventQuery(gp.ev_telemetry) == cudaSuccess) {
+                        gp.telemetry_in_flight = false;
+                        gp.h_recent_last.assign(gp.h_recent_freq, gp.h_recent_freq + total);
+                    }
+                }
+            }
+            if (gp.h_recent_last.size() >= total) {
+                for (size_t i = 0; i < total; ++i) out[i] += gp.h_recent_last[i];
+            }
+        }
+    }
+#endif
+    return out;
 }
 
 std::vector<std::pair<int32_t, int32_t>> moe_read_ranked(const std::string& path, std::string& err) {

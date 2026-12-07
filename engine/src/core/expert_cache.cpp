@@ -600,6 +600,11 @@ void ExpertCache::close() {
     blocking_staging_ = nullptr;
     blocking_staging_bytes_ = 0;
 #endif
+    for (uint8_t* p : extra_dev_) {
+        if (p) cudaFree(p);
+    }
+    extra_dev_.clear();
+    extra_bytes_.clear();
     off_.clear();
     if (!segs_.empty()) {
         release_segmented();
@@ -670,26 +675,49 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     return (int32_t) next_free_++;
 }
 
+int32_t ExpertCache::alloc_extra_slot(int64_t bytes) {
+    if (bytes <= 0) return kNotResident;
+    void* p = nullptr;
+    if (cudaMalloc(&p, (size_t) bytes) != cudaSuccess || !p) {
+        (void) cudaGetLastError();
+        return kNotResident;
+    }
+    const int32_t slot = (int32_t) (slots_ + (int64_t) extra_dev_.size());
+    extra_dev_.push_back((uint8_t*) p);
+    extra_bytes_.push_back(bytes);
+    return slot;
+}
+
 int32_t ExpertCache::admit_at(int64_t layer, int64_t expert, int32_t slot) {
     if (per_layer_ || layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
-    if (slot < 0 || slot >= live_slots_) return kNotResident;
+    const bool in_base = (slot >= 0 && slot < live_slots_);
+    const bool in_extra = (slot >= slots_ && slot < slots_ + (int64_t) extra_dev_.size());
+    if (!in_base && !in_extra) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return kNotResident;
     for (const int32_t r : residency_)   // the slot must be empty (evict_from cleared it)
         if (r == slot) return kNotResident;
     residency_[at] = slot;
-    if (next_free_ < (int64_t) slot + 1) next_free_ = (int64_t) slot + 1;
+    if (in_base && next_free_ < (int64_t) slot + 1) next_free_ = (int64_t) slot + 1;
     ++admitted_;
     return slot;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
+    if (slot >= slots_) {
+        const int64_t idx = (int64_t) slot - slots_;
+        return (idx >= 0 && idx < (int64_t) extra_dev_.size()) ? extra_dev_[(size_t) idx] : nullptr;
+    }
     if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
+    if (slot >= slots_) {
+        const int64_t idx = (int64_t) slot - slots_;
+        return (idx >= 0 && idx < (int64_t) extra_dev_.size()) ? extra_dev_[(size_t) idx] : nullptr;
+    }
     if (slot < 0 || slot >= live_slots_) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;

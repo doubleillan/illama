@@ -1131,6 +1131,12 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     std::vector<float> lilicorr_embd;
     std::vector<llama_pos> lilicorr_pos;
 
+    int64_t prof_steps     = 0;
+    int64_t prof_gather_us = 0;
+    int64_t prof_inj_us    = 0;
+    int64_t prof_dft_us    = 0;
+    int64_t prof_walk_us   = 0;
+
     bool    is_dflash2     = false;
     bool    is_mrope       = false;
     int32_t selector_top_k = 0;
@@ -1364,6 +1370,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
+                const int64_t t_g0 = ggml_time_us();
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
@@ -1383,7 +1390,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                const int64_t t_g1 = ggml_time_us();
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                const int64_t t_g2 = ggml_time_us();
+                if (n_chunk <= 16) {
+                    prof_gather_us += (t_g1 - t_g0);
+                    prof_inj_us    += (t_g2 - t_g1);
+                }
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);
@@ -1454,12 +1467,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t t_d0 = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        const int64_t t_d1 = ggml_time_us();
+        prof_dft_us += (t_d1 - t_d0);
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
 
+        const int64_t t_w0 = ggml_time_us();
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
                 continue;
@@ -1496,6 +1513,16 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     if (sample) {
                         dp.result_q->clear();
                     }
+                }
+                prof_walk_us += (ggml_time_us() - t_w0);
+                if ((++prof_steps % 64) == 0) {
+                    std::fprintf(stderr, "illama_dflash_prof: steps=%lld avg_ms: gather=%.2f dft_inj=%.2f dft_run=%.2f walk=%.2f (dft_total=%.2f)\n",
+                            (long long) prof_steps,
+                            prof_gather_us / 64000.0, prof_inj_us / 64000.0,
+                            prof_dft_us / 64000.0, prof_walk_us / 64000.0,
+                            (prof_gather_us + prof_inj_us + prof_dft_us + prof_walk_us) / 64000.0);
+                    std::fflush(stderr);
+                    prof_gather_us = prof_inj_us = prof_dft_us = prof_walk_us = 0;
                 }
                 continue;
             }
@@ -2930,6 +2957,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
     result.pooling_type = LLAMA_POOLING_TYPE_UNSPECIFIED;
 
     if (has_draft) {
+        result.engram_file.clear();
         // default to global devices value
         if (!params_spec.devices.empty()) {
             result.devices           = params_spec.devices;
@@ -2970,6 +2998,17 @@ common_params common_base_params_to_speculative(const common_params & params) {
 
     if (params_spec.n_ubatch > 0) {
         result.n_ubatch = params_spec.n_ubatch;
+    } else if (has_block_draft) {
+        // DFlash/DSpark decode a single small noise block (typically 8 tokens) per step and chunk
+        // target hidden-state injection by n_ubatch; inheriting a 512+ target ubatch reserves
+        // ~500 MiB of unused draft compute VRAM.
+        const int32_t dft_cap = std::max<int32_t>(32, params_spec.n_max + 1);
+        if (result.n_ubatch > dft_cap) {
+            result.n_ubatch = dft_cap;
+        }
+        if (result.n_batch > dft_cap) {
+            result.n_batch = dft_cap;
+        }
     } else if (spec_mtp && !has_draft && !has_block_draft && result.n_ubatch > 64) {
         // An MTP draft context decodes 1 token during drafting and chunks catch-up batches;
         // inheriting a 512+ target ubatch reserves multi-GiB QSA/mask compute buffers at long contexts.

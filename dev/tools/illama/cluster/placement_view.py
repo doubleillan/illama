@@ -124,6 +124,20 @@ def latest(text):
                         raise ValueError('Invalid expert identities')
             if type(value.get('sampled_ms')) not in (float, int):
                 continue
+            lw_counts = defaultdict(int)
+            for row in rows:
+                if row.get('kind') == 'layers' and row.get('layer', -1) >= 0 and row.get('part') in ('non_expert', 'weights'):
+                    if not any(k in row for k in ('gpu_weights', 'ram_weights', 'file_weights')):
+                        l_idx = row['layer']
+                        wid = lw_counts[l_idx]
+                        lw_counts[l_idx] += 1
+                        row['gpu_weights'] = [wid] if (row.get('gpu_bytes') or 0) > 0 else []
+                        row['ram_weights'] = [wid] if not row['gpu_weights'] and (row.get('ram_allocated_bytes') or 0) > 0 else []
+                        row['file_weights'] = [wid] if not row['gpu_weights'] and not row['ram_weights'] else []
+            for row in rows:
+                if row.get('kind') == 'layers' and row.get('layer', -1) >= 0 and row.get('part') in ('non_expert', 'weights'):
+                    if lw_counts.get(row['layer']):
+                        row.setdefault('n_weight', lw_counts[row['layer']])
             result = value
         except (ValueError, TypeError, KeyError):
             continue
@@ -135,6 +149,7 @@ def tensor_rows(reports,resident=None):
     groups = {}
     seen = set()
     n_expert_by_path = {}
+    layer_weight_index = {}
     for report in reports:
         n_exp = report.get('n_expert')
         if isinstance(n_exp, int) and 0 < n_exp <= 10000 and report.get('path'):
@@ -156,6 +171,23 @@ def tensor_rows(reports,resident=None):
                 device=tensor['device'], gpu_bytes=0, ram_allocated_bytes=0, file_bytes=None,
                 source='engine-live-tensors', measurement='tensor-payload'))
             row['ram_allocated_bytes' if tensor['host'] else 'gpu_bytes'] += tensor['bytes']
+            if kind == 'layers' and layer >= 0 and part == 'weights':
+                lw_key = (report.get('path'), layer)
+                lw = layer_weight_index.setdefault(lw_key, [])
+                tname = str(tensor.get('name') or '')
+                prefix = f'blk.{layer}.'
+                short = tname[len(prefix):] if tname.startswith(prefix) else tname
+                if short.endswith('.weight'):
+                    short = short[:-7]
+                wid = len(lw)
+                lw.append(short)
+                row.setdefault('gpu_weights', [])
+                row.setdefault('ram_weights', [])
+                row.setdefault('file_weights', [])
+                if tensor['host']:
+                    row['ram_weights'].append(wid)
+                else:
+                    row['gpu_weights'].append(wid)
             if tensor['host']:
                 physical=(resident or {}).get(key)
                 row.setdefault('_host_count',0);row['_host_count']+=1
@@ -166,6 +198,11 @@ def tensor_rows(reports,resident=None):
                         row['file_bytes']=(row['file_bytes'] or 0)+tensor['bytes']-physical['resident_bytes']
                         row['file_scope']='mapped-pages-not-resident-in-this-process'
     for row in groups.values():
+        if row.get('kind') == 'layers' and row.get('layer', -1) >= 0 and row.get('part') == 'weights':
+            names = layer_weight_index.get((row.get('path'), row.get('layer')))
+            if names:
+                row['n_weight'] = len(names)
+                row['weight_names'] = names
         if row.get('_host_count',0)!=row.get('_measured_count',0):
             row.pop('ram_bytes',None);row['file_bytes']=None
         row.pop('_host_count',None);row.pop('_measured_count',None)
@@ -394,6 +431,20 @@ def attach(process, text, reports,resident=None):
             all_ram_phys = False
     overhead_gpu = max(0, os_gpu - reported_gpu) if os_gpu is not None else None
     overhead_ram = max(0, os_ram - reported_ram_any) if os_ram is not None else None
+    pinned_host = sum(
+        a.get('bytes', 0) for r in reports for a in r.get('allocations', [])
+        if a.get('host') and 'host' in str(a.get('device', '')).lower()
+    ) + sum(
+        (r.get('ram_allocated_bytes') or 0) for r in rows
+        if r.get('part') in ('experts', 'MoE staging/workspace')
+    )
+    wddm_spill = max(0, os_gpu_shared - pinned_host) if os_gpu_shared is not None else 0
+    if wddm_spill >= 64 * 1024**2:
+        rows.append(dict(kind='overhead', layer=-1, part='gpu_shared_spill',
+            gpu_bytes=0,
+            ram_bytes=wddm_spill,
+            ram_allocated_bytes=wddm_spill,
+            file_bytes=0, source='windows-pdh-shared', measurement='wddm-shared-spill'))
     if (overhead_gpu or 0) > 0 or (overhead_ram or 0) > 0:
         rows.append(dict(kind='overhead', layer=-1, part='engine_overhead',
             gpu_bytes=overhead_gpu if overhead_gpu is not None else 0,

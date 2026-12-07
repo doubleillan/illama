@@ -766,15 +766,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    bool owns_ptr = true;
     std::string name;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
-        device(device), dev_ptr(dev_ptr),
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, bool owns_ptr = true) :
+        device(device), dev_ptr(dev_ptr), owns_ptr(owns_ptr),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (owns_ptr) {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -904,6 +907,18 @@ static const ggml_backend_buffer_i ggml_backend_cuda_buffer_interface = {
     /* .clear           = */ ggml_backend_cuda_buffer_clear,
     /* .reset           = */ NULL,
 };
+
+ggml_backend_buffer_t ggml_backend_cuda_buffer_from_ptr(int device, void * dev_ptr, size_t size) {
+    if (dev_ptr == nullptr || size == 0) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_buffer_type(device);
+    if (buft == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(device, dev_ptr, false);
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+}
 
 // cuda buffer type
 struct ggml_backend_cuda_buffer_type_context {
@@ -2220,6 +2235,277 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+struct ggml_cuda_custom_op_entry {
+    ggml_cuda_custom_op_supports_fn supports_fn = nullptr;
+    ggml_cuda_custom_op_graph_ok_fn graph_ok_fn = nullptr;
+    ggml_cuda_custom_op_compute_fn  compute_fn  = nullptr;
+};
+static constexpr int GGML_CUDA_MAX_CUSTOM_OPS = 8;
+static ggml_cuda_custom_op_entry g_cuda_custom_ops[GGML_CUDA_MAX_CUSTOM_OPS];
+static int g_cuda_custom_op_count = 0;
+
+void ggml_cuda_register_custom_op(
+    ggml_cuda_custom_op_supports_fn supports_fn,
+    ggml_cuda_custom_op_graph_ok_fn graph_ok_fn,
+    ggml_cuda_custom_op_compute_fn  compute_fn) {
+    for (int i = 0; i < g_cuda_custom_op_count; ++i) {
+        if (g_cuda_custom_ops[i].supports_fn == supports_fn) {
+            g_cuda_custom_ops[i].graph_ok_fn = graph_ok_fn;
+            g_cuda_custom_ops[i].compute_fn  = compute_fn;
+            return;
+        }
+    }
+    if (g_cuda_custom_op_count < GGML_CUDA_MAX_CUSTOM_OPS) {
+        g_cuda_custom_ops[g_cuda_custom_op_count++] = { supports_fn, graph_ok_fn, compute_fn };
+    }
+}
+
+static bool ggml_cuda_custom_op_supports_any(const struct ggml_tensor * op) {
+    if (ggml_cuda_qsa_build_mask_supports(op) || ggml_cuda_rms_norm_gated_supports(op) || ggml_cuda_gdn_ba_supports(op)) {
+        return true;
+    }
+    for (int i = 0; i < g_cuda_custom_op_count; ++i) {
+        if (g_cuda_custom_ops[i].supports_fn && g_cuda_custom_ops[i].supports_fn(op)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ggml_cuda_custom_op_graph_ok_any(const struct ggml_tensor * op) {
+    if (ggml_cuda_qsa_build_mask_supports(op) || ggml_cuda_rms_norm_gated_supports(op) || ggml_cuda_gdn_ba_supports(op)) {
+        return true;
+    }
+    for (int i = 0; i < g_cuda_custom_op_count; ++i) {
+        if (g_cuda_custom_ops[i].supports_fn && g_cuda_custom_ops[i].supports_fn(op)) {
+            return g_cuda_custom_ops[i].graph_ok_fn && g_cuda_custom_ops[i].graph_ok_fn(op);
+        }
+    }
+    return false;
+}
+
+static bool ggml_cuda_custom_op_compute_any(struct ggml_tensor * dst, void * stream) {
+    if (ggml_cuda_qsa_build_mask_supports(dst)) {
+        return ggml_cuda_qsa_build_mask_compute(dst, (cudaStream_t) stream);
+    }
+    if (ggml_cuda_rms_norm_gated_supports(dst)) {
+        return ggml_cuda_rms_norm_gated_compute(dst, (cudaStream_t) stream);
+    }
+    if (ggml_cuda_gdn_ba_supports(dst)) {
+        return ggml_cuda_gdn_ba_compute(dst, (cudaStream_t) stream);
+    }
+    for (int i = 0; i < g_cuda_custom_op_count; ++i) {
+        if (g_cuda_custom_ops[i].supports_fn && g_cuda_custom_ops[i].supports_fn(dst)) {
+            return g_cuda_custom_ops[i].compute_fn && g_cuda_custom_ops[i].compute_fn(dst, stream);
+        }
+    }
+    return false;
+}
+
+static __global__ void k_ggml_moe_freq_inc(uint32_t * __restrict__ layer_freq, const int32_t * __restrict__ ids, int n_ids, int n_experts) {
+    for (int i = threadIdx.x; i < n_ids; i += blockDim.x) {
+        const int32_t e = ids[i];
+        if (e >= 0 && e < n_experts) {
+            atomicAdd(&layer_freq[e], 1u);
+        }
+    }
+}
+
+static __global__ void k_ggml_dense_freq_inc(uint32_t * __restrict__ layer_freq, uint32_t n_tok) {
+    if (threadIdx.x == 0 && n_tok > 0) {
+        atomicAdd(layer_freq, n_tok);
+    }
+}
+
+namespace {
+struct GgmlCudaMoeFreqState {
+    std::mutex mu;
+    int32_t device = -1;
+    int32_t max_layers = 0;
+    int32_t n_experts = 0;
+    int32_t max_layer_seen = -1;
+    uint8_t layer_seen[256] = {};
+    uint32_t * d_freq = nullptr;
+    cudaStream_t s_tel = nullptr;
+    cudaEvent_t ev_tel = nullptr;
+    bool copy_in_flight = false;
+    uint32_t * h_freq = nullptr;
+    size_t h_cap = 0;
+    std::vector<uint32_t> h_last;
+};
+GgmlCudaMoeFreqState g_moe_freq;
+} // namespace
+
+extern "C" void ggml_cuda_moe_freq_init(int32_t n_layers, int32_t n_experts) {
+    std::lock_guard<std::mutex> lk(g_moe_freq.mu);
+    if (g_moe_freq.d_freq && g_moe_freq.device >= 0) {
+        int prev = -1; cudaGetDevice(&prev);
+        cudaSetDevice(g_moe_freq.device);
+        if (g_moe_freq.s_tel && g_moe_freq.copy_in_flight) {
+            cudaStreamSynchronize(g_moe_freq.s_tel);
+            g_moe_freq.copy_in_flight = false;
+        }
+        if (n_layers <= 0 || n_experts <= 0 || n_layers != g_moe_freq.max_layers || n_experts != g_moe_freq.n_experts) {
+            cudaFree(g_moe_freq.d_freq);
+            g_moe_freq.d_freq = nullptr;
+            g_moe_freq.max_layers = 0;
+            g_moe_freq.n_experts = 0;
+        } else {
+            cudaMemset(g_moe_freq.d_freq, 0, (size_t) g_moe_freq.max_layers * (size_t) g_moe_freq.n_experts * sizeof(uint32_t));
+        }
+        if (prev >= 0) cudaSetDevice(prev);
+    }
+    g_moe_freq.max_layer_seen = -1;
+    g_moe_freq.h_last.clear();
+    std::memset(g_moe_freq.layer_seen, 0, sizeof(g_moe_freq.layer_seen));
+}
+
+extern "C" bool ggml_cuda_moe_freq_read(int32_t * out_n_layers, int32_t * out_n_experts, uint32_t * out_buf, size_t max_count) {
+    std::lock_guard<std::mutex> lk(g_moe_freq.mu);
+    if (!g_moe_freq.d_freq || g_moe_freq.max_layer_seen < 0 || g_moe_freq.n_experts <= 0) return false;
+    const int32_t nl = g_moe_freq.max_layer_seen + 1;
+    const int32_t nx = g_moe_freq.n_experts;
+    const size_t total = (size_t) nl * (size_t) nx;
+    if (out_n_layers) *out_n_layers = nl;
+    if (out_n_experts) *out_n_experts = nx;
+    if (!out_buf || max_count < total) return true;
+    int prev = -1; cudaGetDevice(&prev);
+    if (g_moe_freq.device >= 0) cudaSetDevice(g_moe_freq.device);
+    if (!g_moe_freq.s_tel) {
+        if (cudaStreamCreateWithFlags(&g_moe_freq.s_tel, cudaStreamNonBlocking) != cudaSuccess) {
+            g_moe_freq.s_tel = nullptr;
+        }
+    }
+    if (!g_moe_freq.ev_tel) {
+        if (cudaEventCreateWithFlags(&g_moe_freq.ev_tel, cudaEventDisableTiming) != cudaSuccess) {
+            g_moe_freq.ev_tel = nullptr;
+        }
+    }
+    if (g_moe_freq.s_tel && (!g_moe_freq.h_freq || g_moe_freq.h_cap < total)) {
+        if (g_moe_freq.copy_in_flight) {
+            cudaStreamSynchronize(g_moe_freq.s_tel);
+            g_moe_freq.copy_in_flight = false;
+        }
+        if (g_moe_freq.h_freq) { cudaFreeHost(g_moe_freq.h_freq); g_moe_freq.h_freq = nullptr; g_moe_freq.h_cap = 0; }
+        if (cudaHostAlloc((void **) &g_moe_freq.h_freq, total * sizeof(uint32_t), cudaHostAllocDefault) == cudaSuccess) {
+            g_moe_freq.h_cap = total;
+        }
+    }
+    bool ok = false;
+    if (g_moe_freq.s_tel && g_moe_freq.ev_tel && g_moe_freq.h_freq) {
+        if (g_moe_freq.copy_in_flight) {
+            const cudaError_t q = cudaEventQuery(g_moe_freq.ev_tel);
+            if (q == cudaSuccess) {
+                g_moe_freq.copy_in_flight = false;
+                g_moe_freq.h_last.assign(g_moe_freq.h_freq, g_moe_freq.h_freq + total);
+            }
+        }
+        if (!g_moe_freq.copy_in_flight) {
+            if (cudaMemcpyAsync(g_moe_freq.h_freq, g_moe_freq.d_freq, total * sizeof(uint32_t), cudaMemcpyDeviceToHost, g_moe_freq.s_tel) == cudaSuccess &&
+                cudaEventRecord(g_moe_freq.ev_tel, g_moe_freq.s_tel) == cudaSuccess) {
+                g_moe_freq.copy_in_flight = true;
+                (void) cudaStreamQuery(g_moe_freq.s_tel);
+                // On the very first poll (no previous frame yet), give a tiny check if it completed immediately.
+                if (g_moe_freq.h_last.size() < total && cudaEventQuery(g_moe_freq.ev_tel) == cudaSuccess) {
+                    g_moe_freq.copy_in_flight = false;
+                    g_moe_freq.h_last.assign(g_moe_freq.h_freq, g_moe_freq.h_freq + total);
+                }
+            }
+        }
+        if (g_moe_freq.h_last.size() >= total) {
+            std::memcpy(out_buf, g_moe_freq.h_last.data(), total * sizeof(uint32_t));
+            ok = true;
+        } else {
+            // Return zeroed frame while first async copy is in flight (never blocks WDDM).
+            std::memset(out_buf, 0, total * sizeof(uint32_t));
+            ok = true;
+        }
+    }
+    if (prev >= 0) cudaSetDevice(prev);
+    return ok;
+}
+
+static void ggml_cuda_moe_freq_record(ggml_backend_cuda_context & ctx, const struct ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[2] || dst->src[2]->type != GGML_TYPE_I32) return;
+    int layer = -1;
+    if (dst->name[0] && std::sscanf(dst->name, "ffn_moe_down-%d", &layer) == 1) {
+        // Matched via graph callback tensor name (works even when down_exps is a view).
+    } else {
+        const char * name = dst->src[0]->name;
+        if (!name || !std::strstr(name, "ffn_down_exps")) return;
+        if (std::sscanf(name, "blk.%d.", &layer) != 1) return;
+    }
+    if (layer < 0 || layer >= 256) return;
+    const int32_t nx = (int32_t) dst->src[0]->ne[2];
+    if (nx <= 0 || nx > 16384) return;
+    if (!g_moe_freq.d_freq || g_moe_freq.n_experts != nx || layer >= g_moe_freq.max_layers) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(g_moe_freq.mu);
+        if (!g_moe_freq.d_freq || g_moe_freq.n_experts != nx || layer >= g_moe_freq.max_layers) {
+            const int32_t alloc_layers = std::max<int32_t>(128, layer + 1);
+            if (g_moe_freq.d_freq) { cudaFree(g_moe_freq.d_freq); g_moe_freq.d_freq = nullptr; }
+            if (cudaMalloc((void **) &g_moe_freq.d_freq, (size_t) alloc_layers * (size_t) nx * sizeof(uint32_t)) == cudaSuccess) {
+                cudaMemsetAsync(g_moe_freq.d_freq, 0, (size_t) alloc_layers * (size_t) nx * sizeof(uint32_t), ctx.stream());
+                g_moe_freq.device = ctx.device;
+                g_moe_freq.max_layers = alloc_layers;
+                g_moe_freq.n_experts = nx;
+                g_moe_freq.max_layer_seen = -1;
+                std::memset(g_moe_freq.layer_seen, 0, sizeof(g_moe_freq.layer_seen));
+            }
+        }
+    }
+    if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers || g_moe_freq.n_experts != nx || g_moe_freq.device != ctx.device) return;
+    g_moe_freq.layer_seen[layer] = 1;
+    if (layer > g_moe_freq.max_layer_seen) g_moe_freq.max_layer_seen = layer;
+    const int n_ids = (int) ggml_nelements(dst->src[2]);
+    if (n_ids > 0) {
+        k_ggml_moe_freq_inc<<<1, 32, 0, ctx.stream()>>>(
+            g_moe_freq.d_freq + (size_t) layer * (size_t) nx,
+            (const int32_t *) dst->src[2]->data,
+            n_ids,
+            nx);
+    }
+}
+
+static void ggml_cuda_dense_freq_record(ggml_backend_cuda_context & ctx, const struct ggml_tensor * dst) {
+    if (!dst || !dst->src[0] || !dst->src[1]) return;
+    // Never overwrite an active MoE counter (n_experts > 1) on hybrid/MoE models that also have shared/dense FFN.
+    if (g_moe_freq.d_freq && g_moe_freq.n_experts > 1) return;
+    const char * name = dst->src[0]->name;
+    if (!name || !std::strstr(name, "ffn_down.weight")) return;
+    int layer = -1;
+    if (std::sscanf(name, "blk.%d.", &layer) != 1 || layer < 0 || layer >= 256) return;
+    const int32_t nx = 1;
+    if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers) {
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(g_moe_freq.mu);
+        if (g_moe_freq.d_freq && g_moe_freq.n_experts > 1) return;
+        if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers) {
+            const int32_t alloc_layers = std::max<int32_t>(128, layer + 1);
+            if (g_moe_freq.d_freq) { cudaFree(g_moe_freq.d_freq); g_moe_freq.d_freq = nullptr; }
+            if (cudaMalloc((void **) &g_moe_freq.d_freq, (size_t) alloc_layers * sizeof(uint32_t)) == cudaSuccess) {
+                cudaMemsetAsync(g_moe_freq.d_freq, 0, (size_t) alloc_layers * sizeof(uint32_t), ctx.stream());
+                g_moe_freq.device = ctx.device;
+                g_moe_freq.max_layers = alloc_layers;
+                g_moe_freq.n_experts = nx;
+                g_moe_freq.max_layer_seen = -1;
+                std::memset(g_moe_freq.layer_seen, 0, sizeof(g_moe_freq.layer_seen));
+            }
+        }
+    }
+    if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers || g_moe_freq.n_experts != 1 || g_moe_freq.device != ctx.device) return;
+    g_moe_freq.layer_seen[layer] = 1;
+    if (layer > g_moe_freq.max_layer_seen) g_moe_freq.max_layer_seen = layer;
+    const uint32_t n_tok = (uint32_t) std::max<int64_t>(1, dst->src[1]->ne[1]);
+    k_ggml_dense_freq_inc<<<1, 1, 0, ctx.stream()>>>(g_moe_freq.d_freq + (size_t) layer, n_tok);
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2414,9 +2700,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT:
             ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
+            ggml_cuda_dense_freq_record(ctx, dst);
             break;
         case GGML_OP_MUL_MAT_ID:
             ggml_cuda_mul_mat_id(ctx, dst);
+            ggml_cuda_moe_freq_record(ctx, dst);
             break;
         case GGML_OP_OUT_PROD:
             ggml_cuda_out_prod(ctx, dst);
@@ -2579,6 +2867,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_LIGHTNING_INDEXER:
             ggml_cuda_lightning_indexer(ctx, dst);
+            break;
+        case GGML_OP_CUSTOM:
+            if (!ggml_cuda_custom_op_compute_any(dst, (void *) ctx.stream())) {
+                return false;
+            }
             break;
         default:
             return false;
@@ -2764,6 +3057,11 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 }
             }
         }
+        if (node->op == GGML_OP_CUSTOM) {
+            if (!ggml_cuda_custom_op_graph_ok_any(node)) {
+                use_cuda_graph = false;
+            }
+        }
 
         if (!use_cuda_graph) {
             break;
@@ -2774,7 +3072,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    uintptr_t k = (uintptr_t) cgraph->nodes[0];
+    if (cgraph->n_nodes > 0) {
+        const ggml_tensor * last = cgraph->nodes[cgraph->n_nodes - 1];
+        k ^= (uintptr_t) cgraph->n_nodes * (uintptr_t) 0x9e3779b97f4a7c15ULL;
+        if (last) {
+            k ^= ((uintptr_t) last->ne[0] << 1) ^ ((uintptr_t) last->ne[1] << 17) ^ ((uintptr_t) last->ne[2] << 33);
+        }
+    }
+    return (const void *) k;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -4677,6 +4983,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         return 2;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU }) &&
+        node->src[0]->type == GGML_TYPE_F32 && cgraph->nodes[i + 1]->type == GGML_TYPE_F32 &&
+        (ggml_is_contiguous(node->src[0]) || (node->src[0]->ne[2] == 1 && node->src[0]->ne[3] == 1 && node->src[0]->nb[0] == sizeof(float)))) {
+        ggml_cuda_op_scale_silu(*cuda_ctx, cgraph->nodes[i + 1], node);
+        return 1;
+    }
+
     return 0;
 }
 
@@ -4823,6 +5136,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 int nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
                 if (nodes_to_skip != 0) {
+                    for (int k = 0; k <= nodes_to_skip; ++k) {
+                        const ggml_tensor * fn = cgraph->nodes[i + k];
+                        if (fn->op == GGML_OP_MUL_MAT_ID) ggml_cuda_moe_freq_record(*cuda_ctx, fn);
+                        else if (fn->op == GGML_OP_MUL_MAT) ggml_cuda_dense_freq_record(*cuda_ctx, fn);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -4849,11 +5167,63 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
+                static const bool illama_op_prof = [] {
+                    const char * e = getenv("ILLAMA_OP_PROF");
+                    return e != nullptr && e[0] != '0';
+                }();
+                const bool prof_this = illama_op_prof && cgraph->n_nodes > 500;
+                static cudaEvent_t prof_ev0 = nullptr, prof_ev1 = nullptr;
+                static double prof_ms[6] = {};
+                static int prof_cnt[6] = {};
+                static int prof_graphs = 0;
+                static const ggml_cgraph * prof_last_g = nullptr;
+                if (prof_this) {
+                    if (!prof_ev0) {
+                        cudaEventCreate(&prof_ev0);
+                        cudaEventCreate(&prof_ev1);
+                    }
+                    if (i == 0 || cgraph != prof_last_g) {
+                        if (prof_last_g != nullptr) {
+                            ++prof_graphs;
+                            if ((prof_graphs & 15) == 0) {
+                                const double d = (double) prof_graphs;
+                                const double tot = prof_ms[0]+prof_ms[1]+prof_ms[2]+prof_ms[3]+prof_ms[4]+prof_ms[5];
+                                std::fprintf(stderr, "illama_op_prof: graphs=%d avg_ms: total=%.2f | moe=%.2f(%d) mm=%.2f(%d) fa=%.2f(%d) gdn=%.2f(%d) qsa=%.2f(%d) other=%.2f(%d)\n",
+                                             prof_graphs, tot/d,
+                                             prof_ms[0]/d, prof_cnt[0]/prof_graphs,
+                                             prof_ms[1]/d, prof_cnt[1]/prof_graphs,
+                                             prof_ms[2]/d, prof_cnt[2]/prof_graphs,
+                                             prof_ms[3]/d, prof_cnt[3]/prof_graphs,
+                                             prof_ms[4]/d, prof_cnt[4]/prof_graphs,
+                                             prof_ms[5]/d, prof_cnt[5]/prof_graphs);
+                                std::fflush(stderr);
+                            }
+                        }
+                        prof_last_g = cgraph;
+                    }
+                    cudaEventRecord(prof_ev0, cuda_ctx->stream());
+                }
+
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                if (prof_this) {
+                    cudaEventRecord(prof_ev1, cuda_ctx->stream());
+                    cudaEventSynchronize(prof_ev1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, prof_ev0, prof_ev1);
+                    int b = 5;
+                    if (node->op == GGML_OP_CUSTOM && node->name[0] && strstr(node->name, "moe")) b = 0;
+                    else if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) b = 1;
+                    else if (node->op == GGML_OP_FLASH_ATTN_EXT || node->op == GGML_OP_FLASH_ATTN_EXT_BANDED) b = 2;
+                    else if (node->op == GGML_OP_GATED_DELTA_NET || node->op == GGML_OP_SSM_CONV) b = 3;
+                    else if (node->op == GGML_OP_LIGHTNING_INDEXER || node->op == GGML_OP_TOP_K || (node->op == GGML_OP_CUSTOM && strstr(node->name, "qsa"))) b = 4;
+                    prof_ms[b] += ms;
+                    prof_cnt[b] += 1;
+                }
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -4934,6 +5304,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (graph_allowed) ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+    int cg_state = 0; // 0=disabled, 1=incompat, 2=warmup/reset, 3=capture, 4=replay
     if (graph_allowed && graph->is_enabled()) {
         const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
         if (graph_compatible) {
@@ -4948,6 +5319,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     }
                     use_cuda_graph = true;
                     cuda_graph_update_required = true;
+                    cg_state = 3;
+                } else {
+                    cg_state = 2;
                 }
                 // else: properties changed or first call - execute directly (use_cuda_graph stays false)
             } else {
@@ -4958,11 +5332,26 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup reset\n", __func__);
                     }
+                    cg_state = 2;
                 } else {
                     use_cuda_graph = true;
                     cuda_graph_update_required = graph->instance == nullptr;
+                    cg_state = cuda_graph_update_required ? 3 : 4;
                 }
             }
+        } else {
+            cg_state = 1;
+        }
+    }
+    {
+        static int64_t cg_cnt[5] = {};
+        static int64_t cg_total = 0;
+        cg_cnt[cg_state]++;
+        if ((++cg_total % 200) == 0) {
+            fprintf(stderr, "illama_cuda_graph: total=%lld replay=%lld capture=%lld warmup_reset=%lld incompat=%lld disabled=%lld\n",
+                    (long long) cg_total, (long long) cg_cnt[4], (long long) cg_cnt[3],
+                    (long long) cg_cnt[2], (long long) cg_cnt[1], (long long) cg_cnt[0]);
+            fflush(stderr);
         }
     }
 #endif // USE_CUDA_GRAPH
@@ -5130,8 +5519,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
 #ifdef USE_CUDA_GRAPH
+    static const bool illama_op_prof_disable_graph = [] {
+        const char * e = getenv("ILLAMA_OP_PROF");
+        return e != nullptr && e[0] != '0';
+    }();
     const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const bool use_cuda_graph = !illama_op_prof_disable_graph && ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
@@ -6007,6 +6400,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_BF16) && op->type == op->src[0]->type;
         case GGML_OP_CLAMP:
             return ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_CUSTOM:
+            return ggml_cuda_custom_op_supports_any(op);
         case GGML_OP_ADD:
         case GGML_OP_SUB:
         case GGML_OP_MUL:

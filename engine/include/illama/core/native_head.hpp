@@ -57,6 +57,7 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    const void* dev_ptr() const { return dev_; }
 
 private:
     void* host_ = nullptr;

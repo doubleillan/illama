@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_EXPERT_MOVE,
+    SERVER_TASK_TYPE_TENSOR_MOVE,
 };
 
 // TODO: change this to more generic "response_format" to replace the "format_response_*" in server-common
@@ -231,6 +232,14 @@ struct server_task {
         int target_tier = 0; // 0 = gpu (VRAM), 1 = ram, 2 = file/ssd
     };
     expert_move_action expert_move;
+
+    // used by SERVER_TASK_TYPE_TENSOR_MOVE
+    struct tensor_move_action {
+        std::string component; // "non_expert", "common", "engram", "draft"
+        int32_t layer = -1;
+        int32_t target_gpu = 1; // 1 = gpu (VRAM), 0 = ram (CPU)
+    };
+    tensor_move_action tensor_move;
 
     server_task() = default;
 

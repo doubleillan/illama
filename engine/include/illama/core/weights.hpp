@@ -35,6 +35,8 @@
 
 namespace illama::core {
 
+struct ModelGeometry;
+
 /// What the loader had to DO for a tensor, decided by `tools/pack_index.py` and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
@@ -130,6 +132,12 @@ public:
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     bool load(const std::string& pack_dir, void* arena_base, uint64_t arena_bytes, std::string& err,
               const std::set<std::string>* skip = nullptr);
+
+    /// Pack-free direct GGUF sizing and loading (no index.txt / dense.bin required).
+    static bool pool_bytes_gguf(const std::vector<std::string>& shards, uint64_t& out, std::string& err,
+                                const std::set<std::string>* skip = nullptr, const ModelGeometry* geom = nullptr);
+    bool load_gguf(const std::vector<std::string>& shards, void* arena_base, uint64_t arena_bytes, std::string& err,
+                   const std::set<std::string>* skip = nullptr, const ModelGeometry* geom = nullptr);
 
     /// A SKIPPED bf16 tensor's values read back from the pack file (the promoted-f32 and the raw 16-bit forms), for
     /// the host-side Q8_0 quantizer of ILLAMA_HC_Q8 (the tensor then has no copy in the arena).

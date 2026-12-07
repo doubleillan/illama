@@ -777,10 +777,10 @@ class Controller:
                     'front': dict(self.front_state) | ({'position': self.front.position, 'context': self.front.limit} if self.front else {}),
                     'back': dict(self.back_state), 'llama': self.llama.status()}
 
-    def runtime_residency(self):
-        return runtime_residency.snapshot(self)
+    def runtime_residency(self, force=False):
+        return runtime_residency.snapshot(self, force=force)
 
-    def worker_status(self, detailed=False):
+    def worker_status(self, detailed=False, force_residency=False):
         state = self.status()
         with self.guard:
             now = time.monotonic()
@@ -802,7 +802,7 @@ class Controller:
                 # Lets a central PC keep its back layers and have this PC host the front stage.
                 'front': {'shared': shared(front), 'model': Path(front['model']).name, 'missing': self.missing(front)},
                 'front_runtime': {k: state['front'][k] for k in ('phase', 'error', 'session', 'position', 'context') if k in state['front']},
-                'tuning': self.tuning(), 'memory': host_memory(), 'residency': self.runtime_residency() if detailed else None,
+                'tuning': self.tuning(), 'memory': host_memory(), 'residency': self.runtime_residency(force=force_residency) if detailed else None,
                 'stages': self.stages.status()}   # llama.cpp layer stages run for a central PC
 
     def tuning(self):
@@ -1199,23 +1199,54 @@ class Controller:
     def _check_model_settings_base(self, model_id, v):
         """One model's execution settings, checked (the model profile and the chat's model settings)."""
         model_id=engines.canonical_model_id(model_id)
+        def _check_component_placement(raw):
+            if not isinstance(raw, dict):
+                raise Problem('component-placement는 객체 형식이어야 합니다.')
+            out = {}
+            for ck, cv in raw.items():
+                if ck in ('engram', 'draft', 'common'):
+                    if cv not in ('gpu', 'ram'):
+                        raise Problem(f'{ck} 배치는 gpu 또는 ram이어야 합니다.')
+                    out[ck] = cv
+                elif ck == 'non_expert':
+                    if not isinstance(cv, dict):
+                        raise Problem('non_expert 배치는 객체 형식이어야 합니다.')
+                    ne_out = {}
+                    for lk, lv in cv.items():
+                        s_lk = str(lk)
+                        if s_lk != 'all' and (not s_lk.isdigit() or not 0 <= int(s_lk) <= 4096):
+                            raise Problem('non_expert 레이어 키는 all 또는 0~4096 정수여야 합니다.')
+                        if lv not in ('gpu', 'ram'):
+                            raise Problem('non_expert 배치는 gpu 또는 ram이어야 합니다.')
+                        ne_out[s_lk] = lv
+                    if ne_out:
+                        out['non_expert'] = ne_out
+                else:
+                    raise Problem(f'지원하지 않는 component-placement 항목: {ck}')
+            return out
+
         if model_id==app_api.MODEL_ID or (isinstance(model_id,str) and (self.catalog.get(model_id) or {}).get('engine')=='moe'):
             # DeepSeek (its two-PC run or a layout of its files): drafting, DSpark and the draft size (its engine keeps the KV in Q8_0); the other values are each PC's profile
             if not isinstance(v,dict): raise Problem('모델 실행 설정은 객체 형식이어야 합니다.')
-            unknown=set(v)-{'draft','dspark','draft-max','context','batch','ubatch','batch-auto','prefill-async','prefill-mode','threads','kv-cache','moe-tier','mmproj-device','mmproj-load-mode',*model_modules.KEYS}
+            unknown=set(v)-{'draft','dspark','draft-max','context','batch','ubatch','batch-auto','prefill-async','prefill-mode','threads','kv-cache','moe-tier','mmproj-device','mmproj-load-mode','component-placement',*model_modules.KEYS}
             if unknown: raise Problem('DeepSeek 실행 설정에서 지원하지 않는 항목: '+', '.join(sorted(map(str,unknown))))
             checked={}
             entry=self.catalog.get(model_id) or {'path':self.saved['profiles']['front']['model'],'engine':'moe'}
             try: model_modules.validate_selection(self.catalog,entry,v)
             except ValueError as error: raise Problem(str(error)) from error
             for k,value in v.items():
+                if k=='component-placement':
+                    cp=_check_component_placement(value)
+                    if cp: checked[k]=cp
+                    continue
                 if k in model_modules.KEYS: checked[k]=value;continue
                 if k=='kv-cache':
                     if value not in ('fp16','int8','q4_0'):raise Problem('지원하지 않는 KV 캐시 형식입니다.')
                     checked[k]=value;continue
                 if k=='moe-tier':
-                    if value not in ('auto','tier','vram'):raise Problem('지원하지 않는 가중치 관리 방식입니다.')
-                    checked[k]=value;continue
+                    norm={'vram':'dense','tier':'moe'}.get(value,value)
+                    if norm not in ('auto','moe','dense'):raise Problem('가중치 관리 방식은 auto, moe 또는 dense여야 합니다.')
+                    checked[k]=norm;continue
                 if k=='prefill-mode':
                     if value not in ('async-chunk','sync-chunk','layer-rotate'):raise Problem('프리필 방식은 async-chunk, sync-chunk, layer-rotate 중 하나여야 합니다.')
                     checked[k]=value;continue
@@ -1236,8 +1267,8 @@ class Controller:
                 if k=='context' and value%256:raise Problem('DeepSeek 컨텍스트는 256의 배수여야 합니다.')
                 checked[k]=int(value)
             return checked
-        allowed={'context','batch','ubatch','batch-auto','prefill-async','prefill-mode','draft','draft-max','threads','vram-margin','vram-margin-gib','ram-margin','ram-margin-gib',
-                 'kv-cache','kv-cache-v','cache-storage','moe-tier','performance','specialized-kernels','mmproj-device','mmproj-threads','mmproj-load-mode',*model_modules.KEYS}
+        allowed={'context','batch','ubatch','batch-auto','prefill-async','prefill-mode','draft','draft-max','threads','parallel-slots','vram-margin','vram-margin-gib','ram-margin','ram-margin-gib',
+                 'kv-cache','kv-cache-v','cache-storage','moe-tier','performance','specialized-kernels','mmproj-device','mmproj-threads','mmproj-load-mode','component-placement',*model_modules.KEYS}
         if not isinstance(model_id,str) or model_id not in self.catalog.refresh():
             raise Problem('등록되지 않은 모델입니다. 모델 목록을 새로고침하십시오: '+str(model_id))
         if not isinstance(v,dict): raise Problem('모델 실행 설정은 객체 형식이어야 합니다.')
@@ -1248,13 +1279,18 @@ class Controller:
         try: model_modules.validate_selection(self.catalog, entry, v)
         except ValueError as error: raise Problem(str(error)) from error
         for k,value in v.items():
+            if k=='component-placement':
+                cp=_check_component_placement(value)
+                if cp: checked[k]=cp
+                continue
             if k=='cache-storage':
                 if entry.get('native_config') or self.preset_setting_rows(model_id): raise Problem('분산/네이티브 실행은 프롬프트 저장본 위치 설정을 지원하지 않습니다.')
                 if value not in ('ram','vram'): raise Problem('저장본 위치는 ram 또는 vram이어야 합니다.')
                 checked[k]=value;continue
             if k=='moe-tier':
-                if value not in ('auto','tier','vram'): raise Problem('MoE 가중치 관리 방식은 auto, tier 또는 vram이어야 합니다.')
-                checked[k]=value;continue
+                norm={'vram':'dense','tier':'moe'}.get(value,value)
+                if norm not in ('auto','moe','dense'): raise Problem('가중치 관리 방식은 auto, moe 또는 dense여야 합니다.')
+                checked[k]=norm;continue
             if k=='prefill-mode':
                 if value not in ('async-chunk','sync-chunk','layer-rotate'): raise Problem('프리필 방식은 async-chunk, sync-chunk, layer-rotate 중 하나여야 합니다.')
                 checked[k]=value;continue
@@ -1285,7 +1321,9 @@ class Controller:
                 if k=='draft' and entry.get('native_config'):raise Problem('이 네이티브 경로는 추측을 끌 수 없습니다.')
                 if value and k in ('vram-margin','ram-margin') and entry.get('native_config'):raise Problem('이 네이티브 경로는 고정 여유를 지원하지 않습니다.')
                 checked[k]=value;continue
-            bounds={'context':(512,1048576),'batch':(1,4096),'ubatch':(1,4096),'draft-max':(1,16),'threads':(1,256),'vram-margin-gib':(.1,256)}
+            bounds={'context':(512,1048576),'batch':(1,4096),'ubatch':(1,4096),'draft-max':(1,16),'threads':(1,256),'parallel-slots':(1,8),'vram-margin-gib':(.1,256)}
+            if k=='parallel-slots' and entry.get('native_config') and value!=1:
+                raise Problem('이 네이티브 경로는 동시 추론 슬롯 변경을 지원하지 않습니다.')
             if k in ('vram-margin-gib','ram-margin-gib'):
                 what='VRAM' if k=='vram-margin-gib' else 'RAM'
                 if type(value) not in (int,float) or not .1<=value<=256:raise Problem(f'{what} 여유 범위는 0.1~256 GiB입니다.')
@@ -1361,7 +1399,7 @@ class Controller:
         eff_ubatch = own.get('ubatch', 128 if base else eff_batch)
         return {'engine_kind':'native' if entry.get('native_config') else 'llama',
                 'controls':model_modules.settings_controls('native' if entry.get('native_config') else 'llama'),
-                'model': model_id, 'saved': own, 'settings': {'batch': eff_batch, 'ubatch': eff_ubatch, 'prefill-async': True, 'prefill-mode': 'async-chunk', **eff_settings, 'kv-cache': engines.model_kv(entry, own)},
+                'model': model_id, 'saved': own, 'settings': {'batch': eff_batch, 'ubatch': eff_ubatch, 'parallel-slots': 1, 'prefill-async': True, 'prefill-mode': 'async-chunk', **eff_settings, 'kv-cache': engines.model_kv(entry, own)},
                 'native': bool(entry.get('native_config')), 'preset': bool(base),
                 'effective_threads':model_modules.native_cpu_threads(layout.load_native(entry['native_config']), own) if entry.get('native_config') else own.get('threads'),
                 'modules': model_modules.view(self.catalog, entry),
@@ -1400,6 +1438,10 @@ class Controller:
             return _public(view)
         current_rows = rows_fn(model) if callable(rows_fn) else None
         if not view.get('loaded') or (previous == self.local_model_settings(model) and previous_rows == current_rows):
+            return _public(view)
+        if body.get('defer_reload'):
+            view['reload'] = False
+            view['reload_pending'] = True
             return _public(view)
         if not self.api.lock.acquire(blocking=False):
             view['reload_pending'] = True
@@ -1708,8 +1750,8 @@ class Controller:
         if options.get('rollback'): opts['rollback'] = int(number(options['rollback'], 0, 64))   # the server's draft size
         for key in ('ram-margin','ram-margin-gib'):
             if key in options:opts[key]=options[key]
-        if options.get('moe-tier') in ('tier', 'vram', 'auto'):
-            opts['moe-tier'] = options['moe-tier']
+        if options.get('moe-tier') in ('moe', 'dense', 'auto', 'tier', 'vram'):
+            opts['moe-tier'] = {'vram': 'dense', 'tier': 'moe'}.get(options['moe-tier'], options['moe-tier'])
         try:
             import ram_reserve
             ram_reserve.reserve_bytes(opts)
@@ -1812,7 +1854,7 @@ class Controller:
         if 'tuning' not in result: raise Problem(node['name'] + ': 상대 PC의 연결 관리자가 메모리 배치 원격 설정을 지원하지 않습니다. 코드를 업데이트하십시오.', 502)
         return {'name': node['name'], 'tuning': result['tuning'], 'memory': result.get('memory', {})}
 
-    def monitor(self):
+    def monitor(self, force=False):
         """This PC and every registered worker: RAM/GPU readings, fetched in parallel with a short timeout."""
         with self.guard:
             nodes = copy.deepcopy(self.saved['nodes'])
@@ -1833,7 +1875,7 @@ class Controller:
                 if legacy and legacy[0]==node.get('url') and time.monotonic()<legacy[1]:
                     r=query('status')
                 else:
-                    try:r = query('monitor', {})
+                    try:r = query('monitor', {'force': True} if force else {})
                     except Problem as exc:
                         if getattr(exc,'worker_http_status',exc.status)!=404:raise
                         with self.guard:self._legacy_monitors[node['id']]=(node.get('url'),time.monotonic()+30)
@@ -1848,7 +1890,7 @@ class Controller:
         for t in threads: t.start()
         for t in threads: t.join(5)
         rows = [r or {'id': n['id'], 'name': n['name'], 'online': False, 'error': '응답 시간 초과'} for r, n in zip(rows, nodes)]
-        return {'pcs': [{'id': '', 'name': self.saved['name'], 'online': True, 'memory': host_memory(), 'residency':self.runtime_residency()}] + rows,
+        return {'pcs': [{'id': '', 'name': self.saved['name'], 'online': True, 'memory': host_memory(), 'residency':self.runtime_residency(force=force)}] + rows,
                 'pc_exec': self.pc_exec_settings()}
 
     def front_control(self, front, line, timeout):
@@ -2041,20 +2083,226 @@ class Controller:
         runtime_residency.invalidate(self)
         return data
 
+    def _read_native_activity(self, expected_pid):
+        if os.name != 'nt' or not expected_pid:
+            return None
+        import ctypes, struct
+        k32 = ctypes.windll.kernel32
+        k32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k32.OpenFileMappingW.restype = ctypes.c_void_p
+        k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+        k32.MapViewOfFile.restype = ctypes.c_void_p
+        k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        FILE_MAP_READ = 0x0004
+        h_map = k32.OpenFileMappingW(FILE_MAP_READ, 0, f'Local\\illama_activity_{expected_pid}')
+        if not h_map:
+            return None
+        raw = None
+        try:
+            hdr_ptr = k32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 32)
+            if not hdr_ptr:
+                return None
+            try:
+                hdr = ctypes.string_at(hdr_ptr, 32)
+            finally:
+                k32.UnmapViewOfFile(hdr_ptr)
+            if len(hdr) < 32 or hdr[:4] != b'ILAC':
+                return None
+            ver, pid_v, nl, nx = struct.unpack_from('<IIII', hdr, 4)
+            if ver != 1 or pid_v != expected_pid or nl <= 0 or nx <= 0 or nl > 512 or nx > 16384:
+                return None
+            count = nl * nx
+            freq_off = (32 + count + 3) & ~3
+            total_bytes = freq_off + count * 4
+            ptr = k32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, total_bytes)
+            if not ptr:
+                return None
+            try:
+                raw = ctypes.string_at(ptr, total_bytes)
+            finally:
+                k32.UnmapViewOfFile(ptr)
+        finally:
+            k32.CloseHandle(h_map)
+        if not raw or len(raw) < freq_off + count * 4:
+            return None
+        tiers = raw[32:32 + count]
+        freqs = struct.unpack_from(f'<{count}I', raw, freq_off)
+        layers = []
+        for l in range(nl):
+            base = l * nx
+            layers.append({
+                'layer': l,
+                'tier': list(tiers[base:base + nx]),
+                'freq': list(freqs[base:base + nx]),
+            })
+        return {
+            'ok': True,
+            'live': True,
+            'source': 'qwen-native',
+            'pid': pid_v,
+            'n_layers': nl,
+            'n_experts': nx,
+            'layers': layers,
+            'sampled_at': time.time(),
+        }
+
+    def expert_activity(self, body=None):
+        body = body or {}
+        pc = body.get('pc')
+        pid = body.get('pid')
+        if pid is not None and (type(pid) is not int or pid <= 0):
+            pid = None
+        if pc == 'all':
+            with self.guard:
+                nodes = [copy.deepcopy(n) for n in self.saved['nodes']]
+            merged = {}
+            any_live = False
+            sources = []
+            local_res = self.expert_activity({'pc': 'local'})
+            if local_res and local_res.get('layers'):
+                any_live = any_live or bool(local_res.get('live'))
+                if local_res.get('source'):
+                    sources.append(local_res['source'])
+                for row in local_res['layers']:
+                    merged[row['layer']] = row
+            for node in nodes:
+                try:
+                    r = remote(node, 'residency/expert-activity', {'pid': None}, timeout=1.2)
+                except Exception:
+                    r = None
+                if isinstance(r, dict) and r.get('layers'):
+                    any_live = any_live or bool(r.get('live'))
+                    if r.get('source'):
+                        sources.append(r['source'])
+                    for row in r['layers']:
+                        l_idx = row['layer']
+                        if l_idx not in merged:
+                            merged[l_idx] = row
+                        else:
+                            cur = merged[l_idx]
+                            cur_sum = sum(cur.get('freq') or ())
+                            new_sum = sum(row.get('freq') or ())
+                            if new_sum > cur_sum:
+                                merged[l_idx] = row
+            layers_out = [merged[k] for k in sorted(merged)]
+            max_exp = max((len(r.get('tier') or ()) for r in layers_out), default=0)
+            return {
+                'ok': True,
+                'live': any_live,
+                'source': '+'.join(dict.fromkeys(sources)) or 'idle',
+                'pc': 'all',
+                'n_layers': (layers_out[-1]['layer'] + 1) if layers_out else 0,
+                'n_experts': max_exp,
+                'layers': layers_out,
+                'sampled_at': time.time(),
+            }
+        if pc and pc != 'local':
+            with self.guard:
+                node = next((copy.deepcopy(n) for n in self.saved['nodes'] if n['id'] == pc), None)
+            if not node:
+                return {'ok': True, 'live': False, 'source': 'offline', 'layers': [], 'sampled_at': time.time()}
+            try:
+                res = remote(node, 'residency/expert-activity', {'pid': pid}, timeout=1.5)
+                if isinstance(res, dict):
+                    res.setdefault('pc', pc)
+                    res.setdefault('sampled_at', time.time())
+                    return res
+            except Exception:
+                pass
+            return {'ok': True, 'live': False, 'source': 'fallback', 'pc': pc, 'layers': [], 'sampled_at': time.time()}
+        llama_obj = getattr(self, 'llama', None)
+        backends = [llama_obj, getattr(getattr(self, 'preset_head', None), 'backend', None)]
+        # 1) Check running native backend (pure-RAM named shared memory — zero disk writes).
+        for b in backends:
+            native = getattr(b, 'native', None)
+            nproc = getattr(native, 'proc', None)
+            if nproc is not None and nproc.poll() is None:
+                if pid is None or nproc.pid == pid:
+                    snap = self._read_native_activity(nproc.pid)
+                    if snap:
+                        snap['pc'] = pc or 'local'
+                        return snap
+        # 2) Check running HTTP llama-server backend.
+        chosen = None
+        fallback = None
+        for b in backends:
+            proc = getattr(b, 'proc', None)
+            port = getattr(b, 'port', None)
+            if proc is not None and proc.poll() is None and port:
+                if fallback is None:
+                    fallback = b
+                if pid is None or proc.pid == pid:
+                    chosen = b
+                    break
+        if chosen is None:
+            chosen = fallback
+        if chosen is None and llama_obj is not None and getattr(llama_obj, 'remote_head', None) is not None:
+            try:
+                rh_node = llama_obj.remote_head.node
+                res = remote(rh_node, 'residency/expert-activity', {'pid': None}, timeout=1.5)
+                if isinstance(res, dict):
+                    res.setdefault('pc', pc or 'local')
+                    res.setdefault('sampled_at', time.time())
+                    return res
+            except Exception:
+                pass
+        if chosen is None:
+            return {'ok': True, 'live': False, 'source': 'idle', 'pc': pc or 'local', 'layers': [], 'sampled_at': time.time()}
+        url = f'http://127.0.0.1:{chosen.port}/illama/experts/activity'
+        req = urllib.request.Request(url, method='GET')
+        try:
+            with urllib.request.urlopen(req, timeout=2.0) as resp:
+                data = json.loads(resp.read().decode('utf-8', 'replace'))
+            if isinstance(data, dict):
+                data['pc'] = pc or 'local'
+                data['pid'] = chosen.proc.pid
+                data['sampled_at'] = time.time()
+                return data
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return {'ok': True, 'live': False, 'source': 'legacy-engine', 'pc': pc or 'local', 'pid': chosen.proc.pid, 'layers': [], 'sampled_at': time.time()}
+        except Exception:
+            pass
+        return {'ok': True, 'live': False, 'source': 'fallback', 'pc': pc or 'local', 'layers': [], 'sampled_at': time.time()}
+
     def rank_order(self, body):
         layer = body.get('layer')
-        if type(layer) is not int or layer < 0 or layer > 4096:
+        all_layers = (layer is None or layer == -1)
+        if not all_layers and (type(layer) is not int or layer < 0 or layer > 4096):
             raise Problem('유효한 레이어 번호를 입력하십시오.')
         pc = body.get('pc')
         pid = body.get('pid')
         if pid is not None and (type(pid) is not int or pid <= 0):
             raise Problem('유효한 엔진 프로세스 번호가 필요합니다.')
+        if pc == 'all':
+            merged = {}
+            sources = []
+            loc = self.rank_order({'pc': 'local', 'layer': -1})
+            for k, v in (loc.get('orders') or {}).items():
+                merged[str(k)] = v
+            if loc.get('source'):
+                sources.append(loc['source'])
+            with self.guard:
+                nodes = [copy.deepcopy(n) for n in self.saved['nodes']]
+            for node in nodes:
+                try:
+                    r = remote(node, 'residency/rank-order', {'layer': -1, 'pid': None}, timeout=5, detail=True)
+                except Exception:
+                    r = None
+                if isinstance(r, dict):
+                    for k, v in (r.get('orders') or {}).items():
+                        if str(k) not in merged and v:
+                            merged[str(k)] = v
+                    if r.get('source'):
+                        sources.append(r['source'])
+            return {'orders': merged, 'source': ' + '.join(dict.fromkeys(sources))}
         if pc and pc != 'local':
             with self.guard:
                 node = copy.deepcopy(self.node(pc))
-            return remote(node, 'residency/rank-order', {'layer': layer, 'pid': pid}, timeout=5, detail=True)
+            return remote(node, 'residency/rank-order', {'layer': -1 if all_layers else layer, 'pid': pid}, timeout=5, detail=True)
 
-        empty = {'order': [], 'source': ''}
+        empty = {'orders': {}, 'source': ''} if all_layers else {'order': [], 'source': ''}
         with self.guard:
             owned = [x for x in runtime_residency.descriptors(self) if x['role'] != 'vision']
             if pid is not None:
@@ -2064,6 +2312,36 @@ class Controller:
             process = owned[0]['process']
             args = process.args if isinstance(process.args, (list, tuple)) else []
             rows = runtime_residency.rows_from_file(runtime_residency.flag(args, '--rows', '--stage-local-config'))
+            if all_layers:
+                rank_paths = []
+                for r in rows:
+                    rp = r.get('rank_path')
+                    if rp:
+                        rank_paths.append((r['start'], r['end'], rp))
+                if not rank_paths:
+                    rp = runtime_residency.flag(args, '--ranked', '--expert-rank', '--expert-profile')
+                    if not rp:
+                        for backend in (getattr(self, 'llama', None), getattr(getattr(self, 'preset_head', None), 'backend', None)):
+                            if getattr(backend, 'proc', None) is process:
+                                rp = (backend.model or {}).get('expert_rank_path')
+                                break
+                    if rp:
+                        rank_paths.append((0, 4096, rp))
+                if not rank_paths:
+                    return empty
+                orders = {}
+                sources = []
+                for lo, hi, rp in rank_paths:
+                    try:
+                        info = expert_ranks.inspect(layout.asset(rp))
+                    except (OSError, ValueError):
+                        continue
+                    if info.get('label'):
+                        sources.append(info['label'])
+                    for l_idx, e_idx in info['pairs']:
+                        if lo <= l_idx < hi:
+                            orders.setdefault(str(l_idx), []).append(e_idx)
+                return {'orders': orders, 'source': ' + '.join(dict.fromkeys(sources))}
             row = next((r for r in rows if r['start'] <= layer < r['end']), None)
             if row is not None:
                 rank_path = row.get('rank_path')
@@ -2248,6 +2526,118 @@ class Controller:
             chosen.layer_slot_limits[key] = limits.copy()
         runtime_residency.invalidate(self)
         return {'supported': True, 'limits': limits, 'defaults': defaults}
+
+    def move_component(self, body):
+        """Manually move non-expert weights, common weights, Engram, or draft/MTP model between VRAM and RAM."""
+        if not isinstance(body, dict):
+            raise Problem('잘못된 요청입니다.')
+        pc = body.get('pc') or ''
+        if pc and pc != 'local':
+            with self.guard:
+                node = next((copy.deepcopy(n) for n in self.saved['nodes'] if n['id'] == pc), None)
+            if not node:
+                raise Problem('등록되지 않은 PC입니다.', 404)
+            fwd = {k: v for k, v in body.items() if k != 'pc'}
+            res = remote(node, 'residency/move-component', fwd, timeout=60)
+            runtime_residency.invalidate(self)
+            return res
+        model_id = body.get('model') or self._active_model_id()
+        if not model_id:
+            raise Problem('현재 로드된 모델이 없습니다.', 409)
+        model_id = engines.canonical_model_id(model_id)
+        cur = copy.deepcopy(self.local_model_settings(model_id))
+        cp = copy.deepcopy(cur.get('component-placement') or {})
+        if 'target' not in body:
+            return {'ok': True, 'model': model_id, 'component_placement': cp}
+        comp = str(body.get('component') or '').strip().lower()
+        if comp not in ('non_expert', 'engram', 'draft', 'common'):
+            raise Problem('이동 대상 항목은 non_expert, common, engram, draft 중 하나여야 합니다.')
+        target = str(body.get('target') or '').strip().lower()
+        if target in ('vram', 'cuda'):
+            target = 'gpu'
+        elif target in ('cpu',):
+            target = 'ram'
+        elif target in ('default', 'reset', 'clear', ''):
+            target = 'auto'
+        if target not in ('gpu', 'ram', 'auto'):
+            raise Problem('대상 위치는 gpu(VRAM), ram(RAM), auto(기본값) 중 하나여야 합니다.')
+        layer = body.get('layer')
+        if comp == 'non_expert':
+            ne = dict(cp.get('non_expert') or {})
+            if layer is None or (type(layer) is int and layer < 0):
+                if target == 'auto':
+                    ne.clear()
+                else:
+                    ne = {'all': target}
+            else:
+                if type(layer) is not int or not 0 <= layer <= 4096:
+                    raise Problem('유효한 레이어 번호를 입력하십시오.')
+                if target == 'auto':
+                    ne.pop(str(layer), None)
+                else:
+                    ne[str(layer)] = target
+            if ne:
+                cp['non_expert'] = ne
+            else:
+                cp.pop('non_expert', None)
+        else:
+            if target == 'auto':
+                cp.pop(comp, None)
+            else:
+                cp[comp] = target
+        if cp:
+            cur['component-placement'] = cp
+        else:
+            cur.pop('component-placement', None)
+        # Try live in-place tensor migration on the running illama server without unloading/reloading.
+        live_moved = False
+        moved_tensors = 0
+        chosen = None
+        llama_obj = getattr(self, 'llama', None)
+        for b in (llama_obj, getattr(getattr(self, 'preset_head', None), 'backend', None)):
+            proc = getattr(b, 'proc', None)
+            port = getattr(b, 'port', None)
+            if proc is not None and proc.poll() is None and port:
+                chosen = b
+                break
+        if chosen is not None and target in ('gpu', 'ram'):
+            url = f'http://127.0.0.1:{chosen.port}/illama/tensors/move'
+            payload = json.dumps({
+                'component': comp,
+                'layer': layer if (type(layer) is int and layer >= 0) else -1,
+                'target': target,
+            }).encode('utf-8')
+            req = urllib.request.Request(url, data=payload, headers={'Content-Type': 'application/json'}, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    mv = json.loads(resp.read().decode('utf-8', 'replace'))
+                    live_moved = bool(mv.get('live_moved', True))
+                    moved_tensors = int(mv.get('moved_tensors', 0))
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode('utf-8', 'replace')
+                if exc.code != 404:
+                    try:
+                        err_obj = json.loads(raw)
+                        msg = err_obj.get('error', {}).get('message') if isinstance(err_obj.get('error'), dict) else err_obj.get('error')
+                    except Exception:
+                        msg = raw
+                    raise Problem(str(msg or f'텐서 실시간 이동 실패 (HTTP {exc.code})'), exc.code)
+            except OSError as exc:
+                raise Problem(f'엔진 연결 실패: {exc}', 502)
+        res = self.application_model_settings({'model': model_id, 'settings': cur, 'defer_reload': True})
+        runtime_residency.invalidate(self)
+        return {
+            'ok': True,
+            'model': model_id,
+            'component': comp,
+            'layer': layer,
+            'target': target,
+            'component_placement': cp,
+            'live_moved': live_moved,
+            'moved_tensors': moved_tensors,
+            'reload': False,
+            'reload_pending': False if live_moved else bool(res.get('reload_pending')),
+        }
 
     def _active_model_id(self):
         st = self.llama.status() if getattr(self, 'llama', None) else {}
@@ -3584,7 +3974,7 @@ def make_server(app, host, port, worker=False, api_only=False):
                         return self.reply(200, app.control_status())
                     if not self.path.startswith('/worker/'): raise Problem('Not found', 404)
                     if app.worker_server is not self.server: raise Problem('작업기가 꺼져 있습니다.', 409)
-                    if self.path == '/worker/monitor': result = app.worker_status(detailed=True)
+                    if self.path == '/worker/monitor': result = app.worker_status(detailed=True, force_residency=bool((body or {}).get('force')))
                     elif self.path == '/worker/start': result = app.start_back(body)
                     elif self.path == '/worker/stop': result = app.stop_back(body.get('session', ''))
                     elif self.path == '/worker/front/start': result = app.host_front(body)
@@ -3683,6 +4073,8 @@ def make_server(app, host, port, worker=False, api_only=False):
                             data = app.worker_save_rank(body)
                         elif action == 'rank-order':
                             data = app.rank_order({'layer': body.get('layer'), 'pid': body.get('pid')})
+                        elif action == 'expert-activity':
+                            data = app.expert_activity({'pc': 'local', 'pid': body.get('pid')})
                         else:
                             raise Problem('Not found', 404)
                         result = {'service': 'illama-worker', 'protocol': VERSION, **data}
@@ -3708,8 +4100,10 @@ def make_server(app, host, port, worker=False, api_only=False):
                 elif self.path == '/api/worker/start': result = app.start_worker()
                 elif self.path == '/api/worker/stop': result = app.stop_worker()
                 elif self.path == '/api/worker/pairing': result = app.pairing()
-                elif self.path == '/api/monitor': result = app.monitor()
+                elif self.path == '/api/monitor': result = app.monitor(force=bool((body or {}).get('force')))
                 elif self.path == '/api/residency/move-experts': result = app.move_experts(body)
+                elif self.path == '/api/residency/expert-activity': result = app.expert_activity(body)
+                elif self.path == '/api/residency/move-component': result = app.move_component(body)
                 elif self.path == '/api/residency/rank-order': result = app.rank_order(body)
                 elif self.path == '/api/residency/lru-policy': result = app.lru_policy(body)
                 elif self.path == '/api/residency/slot-limits': result = app.layer_slot_limits(body)

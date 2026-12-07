@@ -166,10 +166,17 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             illama::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && illama::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+            for (const auto& tensor : gguf.tensors()) {
+                if (!illama::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2) continue;
+                if (tensor.name.ends_with(".attn_qkv_gate.weight")) {
+                    const std::string p = tensor.name.substr(0, tensor.name.size() - std::strlen(".attn_qkv_gate.weight"));
+                    out.insert(p + ".attn_qkv.weight");
+                    out.insert(p + ".attn_gate.weight");
+                    continue;
+                }
+                if (eligible(tensor, include_ple_key))
                     out.insert(tensor.name);
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -224,6 +231,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
 }
 bool NativeDense::keep_unquantized_ple_key(const std::string& pack_dir, std::set<std::string>& skip,
                                            std::string& err) {
+    if (pack_dir.empty()) return true;
     const std::string key = "blk.1.ple_key.weight";
     if (!skip.count(key)) return true;
     int code_bits = -1;
@@ -328,6 +336,50 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     illama::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
             }
             for (const auto& tensor : gguf.tensors()) {
+                if (tensor.name.ends_with(".attn_qkv_gate.weight") && !outside(tensor.name) &&
+                    in_range(tensor.name) && illama::kernels::native_mmvq_supported(tensor.type) &&
+                    tensor.shape.size() == 2) {
+                    const std::string p = tensor.name.substr(0, tensor.name.size() - std::strlen(".attn_qkv_gate.weight"));
+                    const std::string n_qkv = p + ".attn_qkv.weight";
+                    const std::string n_gate = p + ".attn_gate.weight";
+                    auto fq = table.table_.find(n_qkv), fg = table.table_.find(n_gate);
+                    if (fq != table.table_.end() && fg != table.table_.end() &&
+                        seen.insert(n_qkv).second && seen.insert(n_gate).second &&
+                        fq->second.quantized() && fg->second.quantized() &&
+                        tensor.shape[0] == (uint64_t) fq->second.ne0 &&
+                        tensor.shape[0] == (uint64_t) fg->second.ne0 &&
+                        tensor.shape[1] == (uint64_t) (fq->second.ne1 + fg->second.ne1)) {
+                        const uint64_t b_qkv = illama::kernels::native_mmvq_weight_bytes(tensor.type, (int) fq->second.ne0, (int) fq->second.ne1);
+                        const uint64_t b_gate = illama::kernels::native_mmvq_weight_bytes(tensor.type, (int) fg->second.ne0, (int) fg->second.ne1);
+                        const uint8_t* src_base = static_cast<const uint8_t*>(gguf.tensor_data(tensor));
+                        auto upload_slice = [&](WeightRef& ref, const uint8_t* src, uint64_t bytes, const std::string& nm) -> bool {
+                            void* alloc = nullptr;
+                            auto st = cudaMalloc(&alloc, bytes);
+                            DevicePtr data(alloc);
+                            if (st == cudaSuccess) st = cudaMemcpy(data.get(), src, bytes, cudaMemcpyHostToDevice);
+                            if (st != cudaSuccess) { err = "native dense upload " + nm + ": " + cudaGetErrorString(st); return false; }
+                            max_in = (std::max)(max_in, (int) ref.ne0);
+                            total += bytes;
+                            allocated += alloc_bytes(bytes);
+                            DevicePtr packed;
+                            if (tensor.type == 8 && illama::kernels::native_q8_0_packed_enabled() &&
+                                illama::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
+                                std::vector<uint8_t> host(bytes);
+                                illama::kernels::native_q8_0_pack_host(src, host.data(), (int) ref.ne0, (int) ref.ne1);
+                                void* pa = nullptr;
+                                auto pst = cudaMalloc(&pa, bytes);
+                                packed.reset(pa);
+                                if (pst == cudaSuccess) pst = cudaMemcpy(packed.get(), host.data(), bytes, cudaMemcpyHostToDevice);
+                                if (pst != cudaSuccess) { err = "native dense packed upload " + nm; return false; }
+                            }
+                            pending.push_back(Pending{&ref, (int) tensor.type, bytes, std::move(data), std::move(packed)});
+                            return true;
+                        };
+                        if (!upload_slice(fq->second, src_base, b_qkv, n_qkv)) return false;
+                        if (!upload_slice(fg->second, src_base + b_qkv, b_gate, n_gate)) return false;
+                        continue;
+                    }
+                }
                 if (!eligible(tensor, include_ple_key) || outside(tensor.name)) continue;
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {

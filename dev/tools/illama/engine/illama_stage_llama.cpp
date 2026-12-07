@@ -533,9 +533,11 @@ public:
                     if (dev != nullptr) {
                         size_t free_b = 0, total_b = 0;
                         ggml_backend_dev_memory(dev, &free_b, &total_b);
-                        // Leave ~1.75 GiB headroom (Windows WDDM paging floor + CUDA runtime/graphs).
-                        // In embedded mode this runs after server target + draft/MTP + mmproj are already loaded.
-                        const double headroom_gib = 1.75;
+                        double headroom_gib = 1.75;
+                        if (const char * env_res = std::getenv("ILLAMA_VRAM_RESERVE_GIB"); env_res && env_res[0]) {
+                            const double v = std::atof(env_res);
+                            if (v >= 0.0 && v <= 16.0) headroom_gib = v;
+                        }
                         const double usable_gib = std::max(0.0, (double) free_b / 1073741824.0 - headroom_gib);
                         slot_gib = usable_gib / (double) std::max<size_t>(1, remaining);
                     }
@@ -623,7 +625,12 @@ public:
         }
         require(dev!=nullptr,"expert placement requires the selected GPU");
         size_t free=0,total=0;ggml_backend_dev_memory(dev,&free,&total);
-        const size_t reserve_b = (size_t) (1792ULL << 20);
+        double res_gib = 1.75;
+        if (const char * env_res = std::getenv("ILLAMA_VRAM_RESERVE_GIB"); env_res && env_res[0]) {
+            const double v = std::atof(env_res);
+            if (v >= 0.0 && v <= 16.0) res_gib = v;
+        }
+        const size_t reserve_b = (size_t) (res_gib * double(1ULL << 30));
         const size_t usable_b = free > reserve_b ? (free - reserve_b) : 0;
         const size_t bytes=usable_b/std::max<size_t>(1,remaining);
         require(bytes>0 && llama_enable_expert_cache_ranked(ctx_,bytes,expert_rank_.empty()?nullptr:expert_rank_.c_str()),"cannot allocate expert cache in available VRAM after weights/KV/graphs; see log");
@@ -1754,6 +1761,19 @@ struct ServeMoeTier {
         return self->tier->run_chunk(il, n_tokens, ids, weights, x, out);
     }
 
+    static bool dispatch_cuda(int32_t il, int32_t n_tokens, const float * dev_x, const int32_t * dev_ids,
+                              const float * dev_weights, float * dev_out, void * cuda_stream, void * ud) {
+        auto * self = static_cast<ServeMoeTier *>(ud);
+        if (!self || !self->tier || n_tokens <= 0 || self->tier->config().cpu_only) return false;
+        return self->tier->run_cuda_stream(il, n_tokens, dev_x, dev_ids, dev_weights, dev_out, cuda_stream);
+    }
+
+    static bool can_cuda_graph(int32_t il, int32_t n_tokens, void * ud) {
+        auto * self = static_cast<ServeMoeTier *>(ud);
+        if (!self || !self->tier || n_tokens <= 0 || self->tier->config().cpu_only) return false;
+        return self->tier->can_cuda_graph(il, n_tokens);
+    }
+
     void report_placement() noexcept {
         if (!ctx || !model || !tier) return;
         const std::string dev_label = tier->config().cpu_only ? "RAM" : ("GPU " + std::to_string(std::max(0, tier->config().cuda_device)));
@@ -1761,6 +1781,7 @@ struct ServeMoeTier {
         const int64_t l_end   = (layer_hi > 0) ? (int64_t) layer_hi : (int64_t) tier->geom().n_layers;
         emit_llama_tier_placement(ctx, model, *tier, path, std::string(), l_begin, l_end,
                                   dev_label, tier->config().cpu_only, "llama-serve");
+        std::fflush(stderr);
     }
 };
 
@@ -1775,12 +1796,12 @@ bool serve_moe_should_use_tier(const char * model_path, const char * mode, int32
     }
     if (layer_hi > 0 && layer_lo >= layer_hi) return false; // head-only server (0 layers)
     const std::string m = mode ? mode : "auto";
-    if (m == "vram" || m == "dense" || m == "off") return false;
+    if (m == "dense" || m == "vram" || m == "off") return false;
     const bool mixed = ServeMoeTier::is_mixed_gguf(model_path);
     illama::moe::MoeMoeGeom g;
     std::string reason;
     if (!mixed && !ServeMoeTier::probe_uniform(model_path, g, reason)) return false;
-    if (m == "tier" || m == "on") {
+    if (m == "moe" || m == "tier" || m == "on") {
         std::fprintf(stderr, "illama serve: IllamaMoeTier forced (mode=%s, layers=%d:%d) for %s\n",
                      m.c_str(), (int) layer_lo, (int) layer_hi, model_path);
         return true;
@@ -1842,6 +1863,7 @@ void * serve_moe_attach(llama_model * model, const char * model_path, int32_t la
     s->layer_lo = std::max<int32_t>(0, layer_lo);
     s->layer_hi = (layer_hi > 0) ? std::min<int32_t>((int32_t) s->geom.n_layers, layer_hi) : (int32_t) s->geom.n_layers;
     llama_model_set_moe_ext(model, &ServeMoeTier::dispatch, s.get());
+    llama_model_set_moe_ext_cuda(model, &ServeMoeTier::dispatch_cuda, &ServeMoeTier::can_cuda_graph, s.get());
     return s.release();
 }
 
@@ -1873,7 +1895,11 @@ bool serve_moe_seed_and_report(void * handle, llama_context * ctx, const char * 
     size_t free_b = 0, total_b = 0;
     if (auto * dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)) {
         ggml_backend_dev_memory(dev, &free_b, &total_b);
-        const double reserve_gib = 1.75;
+        double reserve_gib = 1.75;
+        if (const char * env_res = std::getenv("ILLAMA_VRAM_RESERVE_GIB"); env_res && env_res[0]) {
+            const double v = std::atof(env_res);
+            if (v >= 0.0 && v <= 16.0) reserve_gib = v;
+        }
         const double usable_gib = std::max(0.0, (double) free_b / double(1ull << 30) - reserve_gib);
         const size_t per_exp = std::max<size_t>(1, s->blobs->blob_bytes());
         mcfg.slot_gib = usable_gib;
@@ -1962,8 +1988,19 @@ bool serve_moe_move_experts(void * handle, int32_t layer, const int32_t * expert
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "IllamaMoeTier not initialized");
         return false;
     }
-    std::vector<int32_t> ids(experts, experts + n_experts);
     std::string err;
+    if (target_tier == 3) {
+        if (!experts || n_experts < 3) {
+            if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "슬롯 상한은 VRAM/RAM/SSD 3개 값이 필요합니다.");
+            return false;
+        }
+        const std::array<int32_t, 3> limits = {experts[0], experts[1], experts[2]};
+        const bool ok = s->tier->set_layer_slot_limits(layer, limits, err);
+        if (!ok && err_buf && err_cap) std::snprintf(err_buf, err_cap, "%s", err.c_str());
+        if (ok) s->report_placement();
+        return ok;
+    }
+    std::vector<int32_t> ids(experts, experts + n_experts);
     const bool ok = s->tier->move_experts(layer, ids, target_tier, err);
     if (!ok && err_buf && err_cap) std::snprintf(err_buf, err_cap, "%s", err.c_str());
     if (ok) s->report_placement();
@@ -1973,6 +2010,54 @@ bool serve_moe_move_experts(void * handle, int32_t layer, const int32_t * expert
 void serve_moe_set_lru_policy(void * handle, int32_t win, int32_t min_miss, bool cpu_first) {
     auto * s = static_cast<ServeMoeTier *>(handle);
     if (s && s->tier) s->tier->set_lru_policy(win, min_miss, cpu_first);
+}
+
+bool serve_moe_activity_snapshot(void * handle, void (*emit)(const char * data, size_t len, void * user), void * user) {
+    auto * s = static_cast<ServeMoeTier *>(handle);
+    if (!s || !s->tier || !emit) return false;
+    const auto & tier = *s->tier;
+    const auto & geom = tier.geom();
+    const int64_t NL = geom.n_layers;
+    const int64_t NX = geom.n_experts;
+    if (NL <= 0 || NX <= 0) return false;
+    const int64_t lo = std::max<int64_t>(0, (int64_t) s->layer_lo);
+    const int64_t hi = std::min<int64_t>(NL, (int64_t) s->layer_hi);
+    const auto freqs = tier.recent_frequency_all_nonblocking();
+    std::string out;
+    out.reserve((size_t) std::max<int64_t>(1, hi - lo) * (size_t) NX * 6 + 256);
+    out += "{\"ok\":true,\"live\":true,\"source\":\"illama-moe-tier\",\"n_layers\":";
+    out += std::to_string(NL);
+    out += ",\"n_experts\":";
+    out += std::to_string(NX);
+    out += ",\"layers\":[";
+    bool first_layer = true;
+    for (int64_t l = lo; l < hi; ++l) {
+        if (!geom.routed(l)) continue;
+        if (!first_layer) out += ',';
+        first_layer = false;
+        out += "{\"layer\":";
+        out += std::to_string(l);
+        out += ",\"tier\":[";
+        for (int64_t e = 0; e < NX; ++e) {
+            if (e) out += ',';
+            int code = 2; // SSD / file
+            if (tier.in_remote(l, e)) code = 3; // Peer card
+            else if (tier.resident(l, e)) code = 0; // VRAM
+            else if (tier.in_arena(l, e)) code = 1; // RAM
+            out += (char) ('0' + code);
+        }
+        out += "],\"freq\":[";
+        const size_t base = (size_t) l * (size_t) NX;
+        const bool has_freq = base + (size_t) NX <= freqs.size();
+        for (int64_t e = 0; e < NX; ++e) {
+            if (e) out += ',';
+            out += std::to_string(has_freq ? freqs[base + (size_t) e] : 0u);
+        }
+        out += "]}";
+    }
+    out += "]}";
+    emit(out.data(), out.size(), user);
+    return true;
 }
 
 void serve_moe_detach(void * handle) {
@@ -1991,8 +2076,9 @@ void register_serve_moe_hooks() {
     hooks.attach_model    = serve_moe_attach;
     hooks.seed_and_report = serve_moe_seed_and_report;
     hooks.move_experts    = serve_moe_move_experts;
-    hooks.set_lru_policy  = serve_moe_set_lru_policy;
-    hooks.detach          = serve_moe_detach;
+    hooks.set_lru_policy    = serve_moe_set_lru_policy;
+    hooks.activity_snapshot = serve_moe_activity_snapshot;
+    hooks.detach            = serve_moe_detach;
     llama_set_serve_moe_hooks(&hooks);
 #endif
 }

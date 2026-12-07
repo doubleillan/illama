@@ -54,12 +54,12 @@ class UnifiedNodes(InferenceNodes):
         # the chat's context (input + output): the model runs with it (alone, split or as a preset), so it goes with every load
         context=None if deepseek(name) else chat_context(options)
         entry=controller().catalog.get(name)
-        if name in before['loaded_models'] and not deepseek(name) and controller().llama.matches(entry,context):
+        if name in before['loaded_models'] and not deepseek(name) and controller().llama.matches(entry,context,parallel_slots=1):
             return {'reused':True}
         if deepseek(name) and name in before['loaded_models'] and controller().api.loaded_signature==controller().api.load_signature(None if name==MODEL_ID else name):
             return {'reused':True}
         self.report(progress,'loading',engine='illama',runtime_model=name)
-        request_json(self.provider.api_base,'/v1/illama/load',payload={'model':name,**({'context':context} if context else {})},timeout=3600)
+        request_json(self.provider.api_base,'/v1/illama/load',payload={'model':name,'parallel_slots':1,**({'context':context} if context else {})},timeout=3600)
         return {'reused':False}
 
     def _control(self,node_id,engine,action='status',selection='',options=None):
@@ -122,6 +122,7 @@ class UnifiedTransport:
             body.update(continue_final_message='reasoning_content', add_generation_prompt=False)
         context = chat_context(payload.get('options'))
         if context is not None: body['context'] = context
+        body['parallel_slots'] = 1
         # Omitted thinking selects the template default, not an explicit off request.
         # Keep model-declared levels (including xhigh) intact on illama's own API.
         from thinking_controls import reasoning_effort

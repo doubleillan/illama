@@ -729,7 +729,7 @@ llama_model_loader::llama_model_loader(
         llm_kv = LLM_KV(llm_arch_from_string(arch_name));
     }
 
-    if (engram_file && engram_file[0] && !engram_loaded_as_split) {
+    if (engram_file && engram_file[0] && !engram_loaded_as_split && arch_name != "dflash") {
         struct ggml_context * extra = nullptr;
         gguf_init_params ep = {true, &extra};
         gguf_context_ptr eh {gguf_init_from_file(engram_file, ep)};

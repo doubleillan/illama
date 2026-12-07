@@ -259,37 +259,57 @@ def _host_process_info(inspect,gpus,gpus_shared):
     except (OSError,KeyError,ValueError):
         return None
 
-def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_processes):
-    gpus_shared={}
-    try:
-        if gpu_reader is residency_os.gpu_processes:
-            gpus,gpus_shared=residency_os.gpu_process_memory()
-        else:
-            gpus=gpu_reader()
-    except (OSError,AttributeError):gpus={}
+def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_processes,os_cache=None,full_os=True):
+    cache=os_cache if isinstance(os_cache,dict) else None
+    gpus={};gpus_shared={}
+    if not full_os and cache is not None and 'gpus' in cache:
+        gpus=cache['gpus'];gpus_shared=cache.get('gpus_shared',{})
+    else:
+        try:
+            if gpu_reader is residency_os.gpu_processes:
+                gpus,gpus_shared=residency_os.gpu_process_memory()
+            else:
+                gpus=gpu_reader()
+        except (OSError,AttributeError):gpus={}
+        if cache is not None:
+            cache['gpus']=gpus;cache['gpus_shared']=gpus_shared
+    proc_cache=cache.setdefault('proc',{}) if cache is not None else {}
+    created_cache=cache.setdefault('created',{}) if cache is not None else {}
     processes=[]
     for desc in rows:
         # Never publish a previous process' readings after that process exited.
         if not alive(desc['process']):continue
         p={k:copy.deepcopy(v) for k,v in desc.items() if k not in ('process','log')}
         p['ram_bytes']=p['gpu_bytes']=p['gpu_shared_bytes']=None
-        created=None
-        try:
-            import psutil
-            try:created=psutil.Process(p['pid']).create_time()
-            except (psutil.Error,OSError):pass
-        except ImportError:
-            created=residency_os.process_create_time(p['pid'])
+        pid=p['pid']
+        created=created_cache.get(pid)
+        if created is None:
+            try:
+                import psutil
+                try:created=psutil.Process(pid).create_time()
+                except (psutil.Error,OSError):pass
+            except ImportError:
+                created=residency_os.process_create_time(pid)
+            if created is not None and cache is not None:
+                created_cache[pid]=created
         log_text=read_log(desc.get('log'),since=created);reports=memory_reports(log_text)
         has_placement=placement_view.latest(log_text) is not None
         ranges=placement_view.host_ranges(reports);physical={}
+        cached_entry=proc_cache.get(pid)
+        use_cached=(not full_os and cached_entry is not None)
         try:
-            if inspect is residency_os.process_memory and (ranges or has_placement):
-                measured=inspect(p['pid'],include_maps=False)
-                if ranges:physical=residency_os.tensor_residency(p['pid'],ranges)
-            else:measured=inspect(p['pid'])
+            if use_cached:
+                measured=cached_entry['measured']
+                physical=cached_entry['physical']
+            else:
+                if inspect is residency_os.process_memory and (ranges or has_placement):
+                    measured=inspect(pid,include_maps=False)
+                    if ranges:physical=residency_os.tensor_residency(pid,ranges)
+                else:measured=inspect(pid)
+                if cache is not None:
+                    proc_cache[pid]={'measured':measured,'physical':physical}
             p.update({k:v for k,v in measured.items() if k!='mapped_files'})
-            p['gpu_bytes']=gpus.get(p['pid']);p['gpu_shared_bytes']=gpus_shared.get(p['pid'])
+            p['gpu_bytes']=gpus.get(pid);p['gpu_shared_bytes']=gpus_shared.get(pid)
             p['gpu_source']='windows-pdh' if p['gpu_bytes'] is not None else None
             mapped=measured.get('mapped_files',{})
             counted=set()
@@ -320,16 +340,75 @@ def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_
         apply_reports(p,reports)
         placement_view.attach(p,log_text,reports,physical)
         if alive(desc['process']):processes.append(p)
-    host_proc=_host_process_info(inspect,gpus,gpus_shared)
+    if not full_os and cache is not None and 'host_proc' in cache:
+        host_proc=copy.deepcopy(cache['host_proc'])
+    else:
+        host_proc=_host_process_info(inspect,gpus,gpus_shared)
+        if cache is not None:
+            cache['host_proc']=copy.deepcopy(host_proc)
     return {'schema':SCHEMA,'sampled_at':time.time(),'state':'ready','processes':processes,'host_process':host_proc}
+
+def _is_generating(app):
+    for attr in ('front_state','back_state'):
+        st=getattr(app,attr,None)
+        if isinstance(st,dict) and st.get('phase')=='busy':
+            return True
+    llama=getattr(app,'llama',None)
+    if llama is not None and getattr(llama,'busy',False):
+        return True
+    return False
+
+def _check_placement_updates(rows,offsets):
+    """Return True only when a process log appended an ILLAMA_PLACEMENT or ILLAMA_RESIDENCY record."""
+    changed=False
+    active_keys=set()
+    for desc in rows:
+        path=desc.get('log')
+        if not path:continue
+        key=(desc['pid'],str(path))
+        active_keys.add(key)
+        try:
+            st=os.stat(path)
+        except OSError:
+            continue
+        prev=offsets.get(key)
+        if prev is None:
+            offsets[key]=st.st_size
+            continue
+        if st.st_size==prev:
+            continue
+        start=prev if st.st_size>prev else 0
+        read_len=st.st_size-start
+        if read_len>256*1024:
+            start=st.st_size-256*1024
+            read_len=256*1024
+        try:
+            with open(path,'rb') as f:
+                f.seek(start)
+                chunk=f.read(read_len)
+            if b'ILLAMA_PLACEMENT ' in chunk or b'ILLAMA_RESIDENCY ' in chunk:
+                changed=True
+        except OSError:
+            pass
+        offsets[key]=st.st_size
+    for key in list(offsets):
+        if key not in active_keys:
+            offsets.pop(key,None)
+    return changed
 
 class Sampler:
     SAMPLE_SECONDS=60
+    FAST_MIN_SECONDS=1.0
 
     def __init__(self):
-        self.lock=threading.Lock();self.busy=False;self.last=0;self.value=None;self.pids=()
+        self.lock=threading.Lock();self.busy=False;self.last=0;self.last_os=0;self.value=None;self.pids=()
+        self.log_offsets={}
+        self.os_cache={}
+        self.dirty=False
+        self.pending_fast=False
         self.revision=0
         self.wake=threading.Event()
+        self.done=threading.Event();self.done.set()
         self.closed=False
 
     def start(self,app):
@@ -345,28 +424,87 @@ class Sampler:
                 self.wake.wait(1)
         threading.Thread(target=run,name='illama-residency-periodic',daemon=True).start()
 
-    def collect(self,app):
+    def collect(self,app,force=False):
         rows=descriptors(app);pids=tuple(x['pid'] for x in rows);now=time.monotonic()
+        generating=_is_generating(app)
         with self.lock:
             if self.pids!=pids:
                 self.value=None
                 self.pids=pids
+                self.log_offsets={}
+                self.os_cache={}
+                self.last_os=0
+                self.dirty=True
+                self.pending_fast=False
                 self.revision+=1
-            if not self.busy and (self.value is None or now-self.last>=self.SAMPLE_SECONDS):
+            placement_changed=_check_placement_updates(rows,self.log_offsets)
+            if placement_changed:
+                if now-self.last>=self.FAST_MIN_SECONDS:
+                    self.dirty=True
+                    self.pending_fast=False
+                else:
+                    self.pending_fast=True
+            if force:
+                self.dirty=True
+                self.pending_fast=False
+                self.last=float('-inf')
+                self.revision+=1
+            if self.pending_fast and now-self.last>=self.FAST_MIN_SECONDS:
+                self.dirty=True
+                self.pending_fast=False
+            # Heavy OS probes (Windows PDH + QueryWorkingSetEx) ONLY run on initial load,
+            # idle 60s refresh, or idle manual refresh — NEVER during active inference.
+            full_os=(
+                self.value is None
+                or (not generating and (now-self.last_os>=self.SAMPLE_SECONDS))
+                or (force and not generating)
+            )
+            due=(self.value is None or self.dirty or full_os)
+            if not self.busy and due:
                 self.busy=True
+                self.dirty=False
+                self.done.clear()
                 revision=self.revision
-                def collect():
-                    try:value=sample(rows)
+                run_full_os=full_os
+                os_cache=self.os_cache
+                def worker():
+                    try:value=sample(rows,os_cache=os_cache,full_os=run_full_os)
                     except Exception as exc:value={'schema':SCHEMA,'sampled_at':time.time(),'state':'error','error':str(exc),'processes':[]}
+                    retrigger=False
                     with self.lock:
                         if self.revision==revision:
+                            t=time.monotonic()
                             self.value=value
-                            self.last=time.monotonic()
+                            self.last=t
+                            if run_full_os:
+                                self.last_os=t
+                        else:
+                            # An invalidation arrived while this sample was running; re-sample immediately.
+                            self.dirty=True
+                        retrigger=self.dirty
                         self.busy=False
-                threading.Thread(target=collect,name='illama-residency-read-only',daemon=True).start()
+                        if not retrigger:
+                            self.done.set()
+                    if retrigger:
+                        self.wake.set()
+                threading.Thread(target=worker,name='illama-residency-read-only',daemon=True).start()
 
-    def snapshot(self,app):
-        self.collect(app)
+    def snapshot(self,app,force=False,wait_timeout=2.0):
+        with self.lock:
+            pending_dirty=self.dirty or force
+        self.collect(app,force=force)
+        if pending_dirty and wait_timeout>0:
+            # Wait briefly so manual moves/refresh see the fresh snapshot on the first poll.
+            deadline=time.monotonic()+wait_timeout
+            while time.monotonic()<deadline:
+                self.collect(app,force=False)
+                with self.lock:
+                    if not self.busy and not self.dirty:
+                        break
+                    done=self.done
+                remaining=deadline-time.monotonic()
+                if remaining<=0:break
+                done.wait(min(remaining,0.2))
         with self.lock:
             return copy.deepcopy(self.value or {'schema':SCHEMA,'state':'collecting' if self.pids else 'ready','processes':[]})
 
@@ -391,15 +529,17 @@ def invalidate(app):
             # Keep the last measurement visible while the replacement is collected.
             # A sampler that started before the move cannot publish its old results.
             service.last=float('-inf')
+            service.dirty=True
             service.revision+=1
+            service.done.clear()
         service.wake.set()
 
-def snapshot(app):
+def snapshot(app,force=False):
     try:
         with _services_lock:
             if app not in _services:_services[app]=Sampler()
             service=_services[app]
-        value=service.snapshot(app)
+        value=service.snapshot(app,force=force)
         module=sys.modules.get('local_vision')
         lifecycles=[getattr(module,'_lifecycle',None),getattr(app,'peer_vision',None)]
         seen=set();value['caches']=[]

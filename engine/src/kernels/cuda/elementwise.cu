@@ -276,6 +276,25 @@ void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t
     }
     scatter_rows_kernel<<<(unsigned) n, 128, 0, (cudaStream_t) stream>>>((const float4*) src, (float4*) dst, rows, width / 4);
 }
+namespace {
+__global__ void hc_mean_reduce_kernel(const float* __restrict__ R, float* __restrict__ dst,
+                                      int64_t N, int64_t HC, int64_t dst_row_stride) {
+    const int64_t t = blockIdx.x;
+    const float inv_hc = 1.0f / (float) HC;
+    const float* base = R + t * HC * N;
+    float* out = dst + t * dst_row_stride;
+    for (int64_t d = threadIdx.x; d < N; d += blockDim.x) {
+        float s = 0.0f;
+        for (int64_t h = 0; h < HC; ++h) s += base[h * N + d];
+        out[d] = s * inv_hc;
+    }
+}
+}  // namespace
+void hc_mean_reduce(const float* R, float* dst, int64_t N, int64_t HC, int64_t dst_row_stride, int64_t T, void* stream) {
+    if (T <= 0 || N <= 0 || HC <= 0) return;
+    hc_mean_reduce_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(R, dst, N, HC, dst_row_stride);
+    check_launch("hc_mean_reduce");
+}
 void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t width, const int32_t* hit_rows,
                            const int32_t* count, void* stream) {
     if (rows <= 0) return;

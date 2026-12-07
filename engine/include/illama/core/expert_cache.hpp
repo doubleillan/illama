@@ -222,6 +222,17 @@ public:
     static void set_vmm(bool enabled);
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
+    /// Allocate an on-demand extra VRAM slot via cudaMalloc (used when manual expert moves grow VRAM beyond initial pool).
+    int32_t alloc_extra_slot(int64_t bytes);
+    int64_t extra_slots() const { return (int64_t) extra_dev_.size(); }
+    int64_t total_slots() const { return slots_ + (int64_t) extra_dev_.size(); }
+    int64_t slot_capacity(int32_t s) const {
+        if (s >= 0 && s < slots_) return (int64_t) (slot_offset(s + 1) - slot_offset(s));
+        const int64_t idx = (int64_t) s - slots_;
+        if (idx >= 0 && idx < (int64_t) extra_bytes_.size()) return extra_bytes_[(size_t) idx];
+        return 0;
+    }
+
     /// Byte offset of slot `s` in the arena (s == slots(): the end).
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
 
@@ -255,6 +266,8 @@ private:
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
+    std::vector<uint8_t*> extra_dev_;   ///< on-demand cudaMalloc'd VRAM slots for manual expert promotion
+    std::vector<int64_t>  extra_bytes_; ///< byte capacity of each extra_dev_ slot
     int64_t admitted_ = 0;
 };
 

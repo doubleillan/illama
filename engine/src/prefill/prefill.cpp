@@ -21,6 +21,7 @@
 #include "illama/kernels/native_qsa_indexer.hpp"
 #include "illama/kernels/ngram.hpp"
 #include "illama/kernels/ple.hpp"
+#include "illama/kernels/elementwise.hpp"
 #include "illama/kernels/native_ple_postops.hpp"
 #include "illama/kernels/iq_kernels.hpp"
 #include "illama/kernels/cpu/expert_layout.hpp"
@@ -2166,6 +2167,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
     const cudaStream_t cs = (cudaStream_t) m.cs;
+    float* dflash_d = nullptr;
+    std::vector<float> dflash_h;
+    struct DFlashScope {
+        float*& p;
+        ~DFlashScope() { if (p) cudaFree(p); }
+    } dflash_scope{dflash_d};
+    if (!dflash_layers.empty() && on_dflash_chunk) {
+        const size_t n_floats = (size_t) m.T * dflash_layers.size() * (size_t) N;
+        if (cudaMalloc((void**) &dflash_d, n_floats * sizeof(float)) != cudaSuccess) {
+            err = "prefill: cannot allocate DFlash capture buffer";
+            return false;
+        }
+        dflash_h.resize(n_floats);
+    }
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);
@@ -2566,6 +2581,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
             const core::LayerView v(*m.wt, l);
+            if (dflash_d != nullptr) {
+                const int64_t K_df = (int64_t) dflash_layers.size();
+                for (int64_t k = 0; k < K_df; ++k) {
+                    if (dflash_layers[(size_t) k] == (int) l) {
+                        illama::kernels::hc_mean_reduce(m.R, dflash_d + (size_t) k * (size_t) N, N, HC, K_df * N, T, m.cs);
+                        break;
+                    }
+                }
+            }
             if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
             if (l == 1 && ple_on && ple_batch) {
@@ -2603,7 +2627,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (e16_lo) m.gemm.bf16(e16_lo, pw.value_bf16, val, nb, N, N, 0, 1.0f);
                     try {
                         illama::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
+                                                                  gate, (int) nb, m.cs, (int) N);
                     } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                 }
                 stats_.ms_ple += ms_since(tp);
@@ -4247,6 +4271,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
+            if (dflash_d != nullptr && on_dflash_chunk) {
+                const size_t n_floats = (size_t) T * dflash_layers.size() * (size_t) N;
+                if (cudaMemcpy(dflash_h.data(), dflash_d, n_floats * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    err = "prefill: DFlash hidden-state copy failed";
+                    return false;
+                }
+                if (!on_dflash_chunk(dflash_h.data(), T, p0, err)) return false;
+            }
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }

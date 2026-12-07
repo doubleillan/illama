@@ -5904,3 +5904,41 @@ void llama_context::set_moe_lru_policy(int win, int min_miss) {
         moe_cache->set_lru_policy(win, min_miss);
     }
 }
+
+int32_t llama_context::move_component_tensors(const char * component, int32_t layer, bool target_gpu, bool is_draft, std::string & err) {
+    synchronize();
+    auto & mdl = const_cast<llama_model &>(get_model());
+    const int32_t moved = mdl.move_component_tensors(component, layer, target_gpu, is_draft, err);
+    if (moved > 0) {
+        for (auto & res : gf_res_prev) {
+            if (res) {
+                res->reset();
+            }
+        }
+        gf_res_prev_active = nullptr;
+        ggml_backend_sched_reset(sched.get());
+    }
+    return moved;
+}
+
+int32_t llama_move_component_tensors(
+        struct llama_context * ctx,
+        const char           * component,
+        int32_t                layer,
+        int32_t                target_gpu,
+        char                 * err_buf,
+        size_t                 err_cap) {
+    if (!ctx) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "컨텍스트가 초기화되지 않았습니다.");
+        return -1;
+    }
+    const bool is_draft = (layer == -2);
+    const int32_t eff_layer = is_draft ? -1 : layer;
+    std::string err;
+    const int32_t moved = ctx->move_component_tensors(component, eff_layer, target_gpu != 0, is_draft, err);
+    if (moved < 0) {
+        if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "%s", err.c_str());
+        return -1;
+    }
+    return moved;
+}

@@ -586,6 +586,48 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
                                                     const int& kbx, const int& iqs) {
     const block_nvfp4* bq4 = (const block_nvfp4*) vbq + kbx;
     float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && !defined(ILLAMA_HIP_GFX906)
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
+        const uint32_t q0 = (uint32_t) get_int_b4(bq4->qs, iqs0);
+        const uint32_t q1 = (uint32_t) get_int_b4(bq4->qs, iqs1);
+        const block_q8_1* bq8 = bq8_1 + (is >> 1);
+        const int i8 = (is & 1) << 2;
+        const uint32_t x0 = (uint32_t) get_int_b4(bq8->qs, i8 + 0);
+        const uint32_t x1 = (uint32_t) get_int_b4(bq8->qs, i8 + 1);
+        const uint32_t x2 = (uint32_t) get_int_b4(bq8->qs, i8 + 2);
+        const uint32_t x3 = (uint32_t) get_int_b4(bq8->qs, i8 + 3);
+        uint32_t w0b[4], w1b[4];
+        asm("{ .reg .b8 b0, b1, b2, b3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+            : "=r"(w0b[0]), "=r"(w0b[1]), "=r"(w0b[2]), "=r"(w0b[3]) : "r"(q0));
+        asm("{ .reg .b8 b0, b1, b2, b3;\n"
+            "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+            : "=r"(w1b[0]), "=r"(w1b[1]), "=r"(w1b[2]), "=r"(w1b[3]) : "r"(q1));
+        half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const int sh = b * 8;
+            const half2 w0 = *reinterpret_cast<const half2*>(&w0b[b]);
+            const half2 w1 = *reinterpret_cast<const half2*>(&w1b[b]);
+            const half2 a0 = __halves2half2(__int2half_rn((int) (int8_t) (x0 >> sh)), __int2half_rn((int) (int8_t) (x2 >> sh)));
+            const half2 a1 = __halves2half2(__int2half_rn((int) (int8_t) (x1 >> sh)), __int2half_rn((int) (int8_t) (x3 >> sh)));
+            acc = __hfma2(w0, a0, acc);
+            acc = __hfma2(w1, a1, acc);
+        }
+        const float sub = __low2float(acc) + __high2float(acc);
+        sum += (ue4m3_to_f32_half(bq4->d[is]) * 2.0f) * __low2float(bq8->ds) * sub;
+    }
+#else
 #pragma unroll
     for (int i = 0; i < 2; i++) {
         const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
@@ -599,6 +641,7 @@ __device__ __forceinline__ float vec_dot_nvfp4_q8_1(const void* __restrict__ vbq
         sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
         sum += ue4m3_to_f32_half(bq4->d[is]) * __low2float(bq8->ds) * (float) sumi;
     }
+#endif
     return sum;
 }
 
@@ -1008,6 +1051,66 @@ template<> struct Split<42> {   // Q2_0
 };
 template<> inline constexpr bool kSplit<40> = true;
 template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && !defined(ILLAMA_HIP_GFX906)
+    struct W { half2 w0[2][4], w1[2][4]; float sc[2]; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_nvfp4* bq4 = (const block_nvfp4*) vbq + kbx;
+        W r;
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int iqs0 = iqs + 2 * i, iqs1 = iqs0 + 1, is = iqs0 >> 1;
+            const uint32_t q0 = (uint32_t) get_int_b4(bq4->qs, iqs0);
+            const uint32_t q1 = (uint32_t) get_int_b4(bq4->qs, iqs1);
+            uint32_t b0[4], b1[4];
+            asm("{ .reg .b8 c0, c1, c2, c3;\n"
+                "  mov.b32 {c0, c1, c2, c3}, %4;\n"
+                "  cvt.rn.f16x2.e2m1x2 %0, c0;\n"
+                "  cvt.rn.f16x2.e2m1x2 %1, c1;\n"
+                "  cvt.rn.f16x2.e2m1x2 %2, c2;\n"
+                "  cvt.rn.f16x2.e2m1x2 %3, c3; }\n"
+                : "=r"(b0[0]), "=r"(b0[1]), "=r"(b0[2]), "=r"(b0[3]) : "r"(q0));
+            asm("{ .reg .b8 c0, c1, c2, c3;\n"
+                "  mov.b32 {c0, c1, c2, c3}, %4;\n"
+                "  cvt.rn.f16x2.e2m1x2 %0, c0;\n"
+                "  cvt.rn.f16x2.e2m1x2 %1, c1;\n"
+                "  cvt.rn.f16x2.e2m1x2 %2, c2;\n"
+                "  cvt.rn.f16x2.e2m1x2 %3, c3; }\n"
+                : "=r"(b1[0]), "=r"(b1[1]), "=r"(b1[2]), "=r"(b1[3]) : "r"(q1));
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                r.w0[i][b] = *reinterpret_cast<const half2*>(&b0[b]);
+                r.w1[i][b] = *reinterpret_cast<const half2*>(&b1[b]);
+            }
+            r.sc[i] = ue4m3_to_f32_half(bq4->d[is]) * 2.0f;
+        }
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+            const int is = (iqs + 2 * i) >> 1;
+            const block_q8_1* bq8 = bq8_1 + (is >> 1);
+            const int i8 = (is & 1) << 2;
+            const uint32_t x0 = (uint32_t) get_int_b4(bq8->qs, i8 + 0);
+            const uint32_t x1 = (uint32_t) get_int_b4(bq8->qs, i8 + 1);
+            const uint32_t x2 = (uint32_t) get_int_b4(bq8->qs, i8 + 2);
+            const uint32_t x3 = (uint32_t) get_int_b4(bq8->qs, i8 + 3);
+            half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int sh = b * 8;
+                const half2 a0 = __halves2half2(__int2half_rn((int) (int8_t) (x0 >> sh)), __int2half_rn((int) (int8_t) (x2 >> sh)));
+                const half2 a1 = __halves2half2(__int2half_rn((int) (int8_t) (x1 >> sh)), __int2half_rn((int) (int8_t) (x3 >> sh)));
+                acc = __hfma2(r.w0[i][b], a0, acc);
+                acc = __hfma2(r.w1[i][b], a1, acc);
+            }
+            sum += r.sc[i] * __low2float(bq8->ds) * (__low2float(acc) + __high2float(acc));
+        }
+        return sum;
+    }
+#else
     struct W { int2 v0[2], v1[2]; float sc[2]; };
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
@@ -1037,6 +1140,7 @@ template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-
         }
         return sum;
     }
+#endif
 };
 
 // One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
@@ -3662,6 +3766,97 @@ int exp_mode_type(int t, int em0) {
 #endif
 int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only
 
+// Blackwell-native fused NVFP4 gate+up+SwiGLU+q8_1 kernel: shares `xq` in shared memory across 32 gate + 32 up rows,
+// uses hardware `cvt.rn.f16x2.e2m1x2` + `hfma2`, applies per-expert s_gate/s_up, and writes `hq` directly without
+// intermediate global gate/up traffic or a separate SwiGLU kernel launch.
+__global__ void __launch_bounds__(256) native_gu_fused_nvfp4_bw_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    block_q8_1* __restrict__ hq)
+{
+    using F = Fmt<40>;
+    __shared__ float res[4][64];
+    extern __shared__ int sx_raw[];
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+    const float sg = L.tail_off ? ((const float*) (blob + L.tail_off))[0] : 1.0f;
+    const float su = L.tail_off ? ((const float*) (blob + L.tail_off))[1] : 1.0f;
+    const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int r0 = blockIdx.x * 32;
+    const block_q8_1* sx = (const block_q8_1*) sx_raw;
+    auto wrow = [&](int i) -> const uint8_t* {
+        return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
+    };
+    for (int c0 = e0; c0 < e1; c0 += 4) {
+        const int cn = min(4, e1 - c0);
+        __syncthreads();
+        for (int j = 0; j < cn; ++j) {
+            const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
+            for (int i = tid; i < xb * 9; i += 256) sx_raw[j * xb * 9 + i] = src[i];
+        }
+        __syncthreads();
+        for (int p = 0; p < 4; ++p) {
+            const int i0 = p * 16 + warp, i1 = i0 + 8;
+            const uint8_t* w0 = wrow(i0);
+            const uint8_t* w1 = wrow(i1);
+            const float sc0 = (i0 < 32) ? sg : su;
+            const float sc1 = (i1 < 32) ? sg : su;
+            auto pass = [&](auto ntc) {
+                constexpr int NTC = decltype(ntc)::value;
+                float s0[NTC], s1[NTC];
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const Split<40>::W ww0 = Split<40>::load(w0, kbx, iqs);
+                    const Split<40>::W ww1 = Split<40>::load(w1, kbx, iqs);
+#pragma unroll
+                    for (int j = 0; j < NTC; ++j) {
+                        const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
+                        s0[j] += Split<40>::apply(ww0, xk, iqs);
+                        s1[j] += Split<40>::apply(ww1, xk, iqs);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NTC; ++j) {
+                    const float a = warp_sum(s0[j]) * sc0;
+                    const float b = warp_sum(s1[j]) * sc1;
+                    if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                }
+            };
+            switch (cn) {
+                case 1: pass(std::integral_constant<int, 1>{}); break;
+                case 2: pass(std::integral_constant<int, 2>{}); break;
+                case 3: pass(std::integral_constant<int, 3>{}); break;
+                default: pass(std::integral_constant<int, 4>{}); break;
+            }
+        }
+        __syncthreads();
+        if (warp < cn) {
+            const float gg = fminf(res[warp][lane], L.swiglu_limit);
+            const float uu = fminf(fmaxf(res[warp][32 + lane], -L.swiglu_limit), L.swiglu_limit);
+            const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+            float amax = fabsf(xi), sum = xi;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
+            y->qs[lane] = q;
+            if (lane == 0) y->ds = q8_1_ds(d, sum);
+        }
+    }
+}
+
 void native_expert_set_mode(int mode, int phase) {
 #if ILLAMA_EXP_LAYOUTS
     g_exp_mode = mode;
@@ -3778,6 +3973,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const bool prom_large = cap_groups > 0 && cap_entries / cap_groups >= 64;
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+    static const bool is_blackwell = [] {
+#if defined(ILLAMA_HIP_GFX906)
+        return false;
+#else
+        int dev = 0, maj = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return maj >= 10 && !(std::getenv("ILLAMA_NO_BW_NVFP4") && std::getenv("ILLAMA_NO_BW_NVFP4")[0] != '0');
+#endif
+    }();
+    const bool bw_nvfp4_fused = is_blackwell && !g_old_kernels && !prom_large &&
+                                L.gu_type == 40 && (L.up_type < 0 || L.up_type == 40) &&
+                                L.n_ff % 32 == 0 && !(lora && lora->a_d != nullptr) &&
+                                (L.n_embd / 32) * 4 * sizeof(block_q8_1) <= 40960;
+    if (bw_nvfp4_fused && g_exp_phase != 2) {
+        const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) gy);
+        const size_t sh = (size_t) 4 * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        native_gu_fused_nvfp4_bw_kernel<<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+        check("native_expert_grouped/gu fused nvfp4 bw");
+    }
     const int gu_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_embd == 2560 && gu_split(L.gu_type)) ? 16 : GU_ROWS;
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if ILLAMA_EXP_LAYOUTS
@@ -3790,9 +4005,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if ILLAMA_EXP_LAYOUTS
-    const bool fused_gu = em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
-                          L.n_ff % 32 == 0;
-    if (fused_gu && g_exp_phase != 2) {
+    const bool fused_gu = bw_nvfp4_fused || (em0 == 8 && ((kExpLds16 && L.gu_type == 16) || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23) &&
+                          L.n_ff % 32 == 0);
+    if (fused_gu && !bw_nvfp4_fused && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
         switch (L.gu_type) {
@@ -3929,4 +4144,232 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 }
 
 #include "fork/fork_weighted_sum.cuh"   // Illama-DS4 fork code (docs/UPSTREAM_SYNC.md)
+
+__global__ void moe_fill_vram_meta_kernel(
+    const uint64_t* __restrict__ layer_ptrs,
+    const int32_t*  __restrict__ d_ids,
+    int32_t nt, int32_t K, int32_t NX,
+    unsigned long long* __restrict__ d_ptr,
+    int32_t* __restrict__ d_start,
+    int32_t* __restrict__ d_ng,
+    int32_t* __restrict__ d_dst,
+    int32_t* __restrict__ d_tok,
+    uint32_t* __restrict__ d_freq)
+{
+    const int32_t total = nt * K;
+    for (int32_t i = threadIdx.x; i < total; i += blockDim.x) {
+        const int32_t e = d_ids[i];
+        d_ptr[i] = (e >= 0 && e < NX) ? (unsigned long long) layer_ptrs[e] : 0ULL;
+        if (d_freq && e >= 0 && e < NX) atomicAdd(&d_freq[e], 1u);
+        d_start[i] = i;
+        d_dst[i] = i;
+        d_tok[i] = i / K;
+    }
+    if (threadIdx.x == 0) {
+        d_start[total] = total;
+        d_ng[0] = total;
+    }
+}
+
+void moe_fill_vram_meta(const uint64_t* layer_ptrs, const int32_t* d_ids, int nt, int K, int NX,
+                        unsigned long long* d_ptr, int32_t* d_start, int32_t* d_ng,
+                        int32_t* d_dst, int32_t* d_tok, void* stream, uint32_t* d_freq) {
+    moe_fill_vram_meta_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(
+        layer_ptrs, d_ids, nt, K, NX, d_ptr, d_start, d_ng, d_dst, d_tok, d_freq);
+}
+
+// Alignment-safe 128-bit (uint4) / 64-bit (uint2) vectorized load of all 32 bytes of block_nvfp4::qs.
+// Strictly stays within [qs, qs + 32) and guarantees exact 16B/8B alignment on every load (block_nvfp4 is 36B).
+__device__ __forceinline__ void load_nvfp4_qs32_vec(const uint8_t* __restrict__ qs, uint32_t q[8]) {
+    const uintptr_t addr = (uintptr_t) qs;
+    const unsigned rem = (unsigned) (addr & 15u);
+    if (rem == 0u) {
+        const uint4 v0 = __ldg((const uint4*) (qs + 0));
+        const uint4 v1 = __ldg((const uint4*) (qs + 16));
+        q[0] = v0.x; q[1] = v0.y; q[2] = v0.z; q[3] = v0.w;
+        q[4] = v1.x; q[5] = v1.y; q[6] = v1.z; q[7] = v1.w;
+    } else if (rem == 8u) {
+        const uint2 v0 = __ldg((const uint2*) (qs + 0));
+        const uint2 v1 = __ldg((const uint2*) (qs + 8));
+        const uint2 v2 = __ldg((const uint2*) (qs + 16));
+        const uint2 v3 = __ldg((const uint2*) (qs + 24));
+        q[0] = v0.x; q[1] = v0.y; q[2] = v1.x; q[3] = v1.y;
+        q[4] = v2.x; q[5] = v2.y; q[6] = v3.x; q[7] = v3.y;
+    } else if (rem == 4u) {
+        q[0] = __ldg((const uint32_t*) (qs + 0));
+        const uint2 v1 = __ldg((const uint2*) (qs + 4));   // addr+4 is 8B-aligned
+        const uint4 v2 = __ldg((const uint4*) (qs + 12));  // addr+12 is 16B-aligned
+        q[7] = __ldg((const uint32_t*) (qs + 28));
+        q[1] = v1.x; q[2] = v1.y;
+        q[3] = v2.x; q[4] = v2.y; q[5] = v2.z; q[6] = v2.w;
+    } else { // rem == 12u
+        q[0] = __ldg((const uint32_t*) (qs + 0));
+        const uint4 v1 = __ldg((const uint4*) (qs + 4));   // addr+4 is 16B-aligned
+        const uint2 v2 = __ldg((const uint2*) (qs + 20));  // addr+20 is 8B-aligned
+        q[7] = __ldg((const uint32_t*) (qs + 28));
+        q[1] = v1.x; q[2] = v1.y; q[3] = v1.z; q[4] = v1.w;
+        q[5] = v2.x; q[6] = v2.y;
+    }
+}
+
+// ---- Blackwell FP16-direct NVFP4 MoE pipeline (zero q8_1, zero int8->half, direct d_ids lookup) ----
+__device__ __forceinline__ float dot_nvfp4_f16_block64(const block_nvfp4* __restrict__ bq4, const half* __restrict__ sx64) {
+    float sum = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && !defined(ILLAMA_HIP_GFX906)
+    const uint32_t d_pack = __ldg((const uint32_t*) bq4->d);
+    uint32_t q[8];
+    load_nvfp4_qs32_vec(bq4->qs, q);
+#pragma unroll
+    for (int is = 0; is < 4; ++is) {
+        const uint32_t q0 = q[is * 2 + 0];
+        const uint32_t q1 = q[is * 2 + 1];
+        uint32_t w0b[4], w1b[4];
+        asm("{ .reg .b8 c0, c1, c2, c3;\n"
+            "  mov.b32 {c0, c1, c2, c3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, c0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, c1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, c2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, c3; }\n"
+            : "=r"(w0b[0]), "=r"(w0b[1]), "=r"(w0b[2]), "=r"(w0b[3]) : "r"(q0));
+        asm("{ .reg .b8 c0, c1, c2, c3;\n"
+            "  mov.b32 {c0, c1, c2, c3}, %4;\n"
+            "  cvt.rn.f16x2.e2m1x2 %0, c0;\n"
+            "  cvt.rn.f16x2.e2m1x2 %1, c1;\n"
+            "  cvt.rn.f16x2.e2m1x2 %2, c2;\n"
+            "  cvt.rn.f16x2.e2m1x2 %3, c3; }\n"
+            : "=r"(w1b[0]), "=r"(w1b[1]), "=r"(w1b[2]), "=r"(w1b[3]) : "r"(q1));
+        const half* s = sx64 + is * 16;
+        half2 acc = __float2half2_rn(0.0f);
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const half2 w0 = *reinterpret_cast<const half2*>(&w0b[b]);
+            const half2 w1 = *reinterpret_cast<const half2*>(&w1b[b]);
+            const half2 a0 = __halves2half2(s[b], s[b + 8]);
+            const half2 a1 = __halves2half2(s[b + 4], s[b + 12]);
+            acc = __hfma2(w0, a0, acc);
+            acc = __hfma2(w1, a1, acc);
+        }
+        const uint8_t d_byte = (uint8_t) ((d_pack >> (is * 8)) & 0xFFu);
+        sum += (ue4m3_to_f32_half(d_byte) * 2.0f) * (__low2float(acc) + __high2float(acc));
+    }
+#else
+    (void) bq4; (void) sx64;
+#endif
+    return sum;
+}
+
+__global__ void __launch_bounds__(256) nvfp4_bw_gu_swiglu_f16_kernel(
+    const uint64_t* __restrict__ layer_ptrs,
+    const int32_t*  __restrict__ d_ids,
+    int32_t K,
+    int32_t NX,
+    const float* __restrict__ dev_x,
+    NativeExpertLayout L,
+    half* __restrict__ h_f16,
+    uint32_t* __restrict__ d_freq)
+{
+    extern __shared__ half sx[];
+    __shared__ float res[64];
+    const int k = blockIdx.y;
+    const int tok = k / K;
+    const int32_t e = d_ids[k];
+    if (d_freq && blockIdx.x == 0 && threadIdx.x == 0 && e >= 0 && e < NX) {
+        atomicAdd(&d_freq[e], 1u);
+    }
+    const uint8_t* blob = (e >= 0 && e < NX) ? (const uint8_t*) (uintptr_t) layer_ptrs[e] : nullptr;
+    if (!blob) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int H = (int) L.n_embd, nb = H >> 6;
+    const float* x_tok = dev_x + (size_t) tok * (size_t) H;
+    for (int i = tid; i < H; i += 256) sx[i] = __float2half_rn(__ldg(x_tok + i));
+    __syncthreads();
+    const float sg = L.tail_off ? __ldg((const float*) (blob + L.tail_off) + 0) : 1.0f;
+    const float su = L.tail_off ? __ldg((const float*) (blob + L.tail_off) + 1) : 1.0f;
+    const int r0 = blockIdx.x * 32;
+    auto wrow = [&](int i) -> const block_nvfp4* {
+        return (const block_nvfp4*) (blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row);
+    };
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const int i0 = p * 16 + warp, i1 = i0 + 8;
+        const block_nvfp4* w0 = wrow(i0);
+        const block_nvfp4* w1 = wrow(i1);
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int kbx = lane; kbx < nb; kbx += 32) {
+            const half* xk = sx + kbx * 64;
+            s0 += dot_nvfp4_f16_block64(w0 + kbx, xk);
+            s1 += dot_nvfp4_f16_block64(w1 + kbx, xk);
+        }
+        s0 = warp_sum(s0) * (i0 < 32 ? sg : su);
+        s1 = warp_sum(s1) * (i1 < 32 ? sg : su);
+        if (lane == 0) { res[i0] = s0; res[i1] = s1; }
+    }
+    __syncthreads();
+    if (tid < 32) {
+        const float gg = fminf(res[tid], L.swiglu_limit);
+        const float uu = fminf(fmaxf(res[32 + tid], -L.swiglu_limit), L.swiglu_limit);
+        const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+        h_f16[(size_t) k * (size_t) L.n_ff + (size_t) (r0 + tid)] = __float2half_rn(xi);
+    }
+}
+
+__global__ void __launch_bounds__(256) nvfp4_bw_down_f16_kernel(
+    const uint64_t* __restrict__ layer_ptrs,
+    const int32_t*  __restrict__ d_ids,
+    int32_t NX,
+    const half* __restrict__ h_f16,
+    NativeExpertLayout L,
+    float* __restrict__ d_parts)
+{
+    extern __shared__ half sh[];
+    const int k = blockIdx.y;
+    const int32_t e = d_ids[k];
+    const uint8_t* blob = (e >= 0 && e < NX) ? (const uint8_t*) (uintptr_t) layer_ptrs[e] : nullptr;
+    if (!blob) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int FF = (int) L.n_ff, nb = FF >> 6;
+    const half* h_src = h_f16 + (size_t) k * (size_t) FF;
+    for (int i = tid; i < FF; i += 256) sh[i] = __ldg(h_src + i);
+    __syncthreads();
+    const float sd = L.tail_off ? __ldg((const float*) (blob + L.tail_off) + 2) : 1.0f;
+    // 8-lane sub-warp per row when nb <= 8 (e.g. FF=512 -> nb=8, 4 rows/warp = 32 rows/block, 100% active lanes).
+    if (nb <= 8) {
+        const int sub_row = lane >> 3, sub_lane = lane & 7;
+        const int row = blockIdx.x * 32 + warp * 4 + sub_row;
+        if (row >= (int) L.n_embd) return;
+        const block_nvfp4* w = (const block_nvfp4*) (blob + L.down_off + (size_t) row * L.d_row);
+        float acc = (sub_lane < nb) ? dot_nvfp4_f16_block64(w + sub_lane, sh + sub_lane * 64) : 0.0f;
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1);
+        if (sub_lane == 0) d_parts[(size_t) k * (size_t) L.n_embd + (size_t) row] = acc * sd;
+    } else {
+        const int row = blockIdx.x * 8 + warp;
+        if (row >= (int) L.n_embd) return;
+        const block_nvfp4* w = (const block_nvfp4*) (blob + L.down_off + (size_t) row * L.d_row);
+        float acc = 0.0f;
+        for (int kbx = lane; kbx < nb; kbx += 32) {
+            acc += dot_nvfp4_f16_block64(w + kbx, sh + kbx * 64);
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) d_parts[(size_t) k * (size_t) L.n_embd + (size_t) row] = acc * sd;
+    }
+}
+
+void native_expert_nvfp4_bw_f32(const NativeExpertLayout& L, const uint64_t* layer_ptrs,
+                                const int32_t* d_ids, int K, int NX, const float* dev_x,
+                                void* d_scratch, float* d_parts, void* stream, int nt,
+                                uint32_t* d_freq) {
+    cudaStream_t s = (cudaStream_t) stream;
+    half* h_f16 = (half*) d_scratch;
+    const int n_ent = nt * K;
+    const dim3 g_gu((unsigned) (L.n_ff / 32), (unsigned) n_ent);
+    const size_t sh_x = (size_t) L.n_embd * sizeof(half);
+    nvfp4_bw_gu_swiglu_f16_kernel<<<g_gu, 256, sh_x, s>>>(layer_ptrs, d_ids, K, NX, dev_x, L, h_f16, d_freq);
+    const int down_rows_per_blk = (L.n_ff / 64 <= 8) ? 32 : 8;
+    const dim3 g_dn((unsigned) ((L.n_embd + down_rows_per_blk - 1) / down_rows_per_blk), (unsigned) n_ent);
+    const size_t sh_h = (size_t) L.n_ff * sizeof(half);
+    nvfp4_bw_down_f16_kernel<<<g_dn, 256, sh_h, s>>>(layer_ptrs, d_ids, NX, h_f16, L, d_parts);
+}
+
 }  // namespace illama::kernels

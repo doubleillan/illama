@@ -344,7 +344,7 @@ def free_port():
 #   gemma4-assistant: 12B +578/+866 MiB, 26B +634/+1114 MiB at 32K/128K, 31B +1142/+1718 MiB at 64K/128K
 #     -> file size + ~100 MiB + up to 9 KiB per context token (the 31B rate, used for all of them)
 #   dflash (Muse 30B): +2378 MiB at both 32K and 128K -> file size + ~830 MiB
-UNMEASURED_DRAFT = {'gemma4-assistant': (100, 9 / 1024), 'dflash': (830, 0)}   # arch: (MiB, MiB per token)
+UNMEASURED_DRAFT = {'gemma4-assistant': (100, 9 / 1024), 'dflash': (160, 0)}   # arch: (MiB, MiB per token)
 
 
 def draft_reserve_mib(model, context):
@@ -364,6 +364,59 @@ def draft_reserve_mib(model, context):
 # pairs of different types, need the engine built with GGML_CUDA_FA_ALL_QUANTS=ON to run flash attention on the GPU.
 KV_TYPES = {'bf16': 'bf16', 'fp16': 'f16', 'int8': 'q8_0', 'q5_1': 'q5_1', 'q5_0': 'q5_0', 'q4_1': 'q4_1',
             'iq4_nl': 'iq4_nl', 'q4_0': 'q4_0'}
+
+MOE_TIER_ALIASES = {'vram': 'dense', 'tier': 'moe'}
+
+
+def normalize_moe_tier(value):
+    if value is None or value == '':
+        return 'auto'
+    v = MOE_TIER_ALIASES.get(str(value).strip().lower(), str(value).strip().lower())
+    return v if v in ('auto', 'moe', 'dense') else 'auto'
+
+
+def resolve_moe_tier(model, options, memory=None):
+    """Resolve moe-tier ('dense', 'moe', 'auto'). 'auto' decides strictly by VRAM capacity."""
+    mode = normalize_moe_tier((options or {}).get('moe-tier'))
+    if mode in ('dense', 'moe'):
+        return mode
+    raw_bytes = model.get('bytes')
+    model_bytes = int(raw_bytes) if isinstance(raw_bytes, (int, float)) and raw_bytes > 0 else 0
+    if model_bytes <= 0 and model.get('path'):
+        try:
+            model_bytes = Path(model['path']).stat().st_size
+        except OSError:
+            model_bytes = 0
+    if memory is None:
+        try:
+            from pc_connect import host_memory
+            memory = host_memory()
+        except Exception:
+            memory = None
+    free_vram = 0
+    if isinstance(memory, dict):
+        gpus = memory.get('gpus') or []
+        if gpus:
+            g0 = gpus[0]
+            if isinstance(g0.get('free'), (int, float)) and g0['free'] > 0:
+                free_vram = int(g0['free'])
+            elif isinstance(g0.get('free_bytes'), (int, float)) and g0['free_bytes'] > 0:
+                free_vram = int(g0['free_bytes'])
+            elif isinstance(g0.get('vram_free'), (int, float)):
+                free_vram = int(g0['vram_free'] * (1024 ** 3))
+            elif isinstance(g0.get('vram_total'), (int, float)) and isinstance(g0.get('vram_used'), (int, float)):
+                free_vram = max(0, int((g0['vram_total'] - g0['vram_used']) * (1024 ** 3)))
+    headroom = 3 * (1024 ** 3)
+    if free_vram > headroom and model_bytes > 0 and model_bytes + headroom <= free_vram:
+        return 'dense'
+    return 'moe'
+
+
+def direct_native_config(model):
+    """Return explicit native profile config if present; all GGUF models otherwise route via `illama serve` + ILLAMA_MOE_TIER."""
+    if model.get('native_config'):
+        return layout.load_native(model['native_config'])
+    return None
 
 
 def draft_max(model, options):
@@ -402,6 +455,8 @@ class LlamaBackend:
         self.chain, self.stage_args = None, []
         self.stage_placement = None
         self.chat_context = self.loaded_context = None   # the chat's last context; the one the running model started with
+        self.chat_parallel_slots = None
+        self.loaded_parallel_slots = 1
         self.proc, self.model, self.port, self.log = None, None, None, None
         self.lock = threading.RLock()
         self.native = None
@@ -491,11 +546,15 @@ class LlamaBackend:
         try: return log_tail(self.log, 3000) if self.log is not None else ''
         except (OSError, AttributeError): return ''
 
-    def load_signature(self, model, context=None):
+    def load_signature(self, model, context=None, parallel_slots=None):
         options = copy.deepcopy(self.settings(model['id']))
         requested = context or self.chat_context
         if requested and not model.get('native_config'):
             options['context'] = min(int(requested), int(model.get('context_length') or requested))
+        if not model.get('native_config'):
+            slot_override = parallel_slots if parallel_slots is not None else self.chat_parallel_slots
+            eff_slots = max(1, min(8, int(slot_override if slot_override is not None else (options.get('parallel-slots') or 1))))
+            options['parallel-slots'] = eff_slots
         chain = self.chain_of(model) if not model.get('native_config') else None
         model = model_modules.apply(self.catalog, model, options)
         assets = {k:model.get(k) for k in ('id','path','projector','engram_path','expert_rank_path','draft_path','draft_type','mtp','parameters','recipe_components')}
@@ -509,10 +568,10 @@ class LlamaBackend:
                            'expert_rank':__import__('expert_ranks').public(__import__('expert_ranks').resolve(options['rank-module'])) if options.get('rank-module') not in (None,'','auto','none') else None,
                            'rows':chain.rows if chain is not None else None}, sort_keys=True, default=str)
 
-    def matches(self, model, context=None):
+    def matches(self, model, context=None, parallel_slots=None):
         return bool(self.proc and self.proc.poll() is None and self.model and self.model['id']==model['id']
                     and self.chain_healthy() and self.loaded_signature is not None
-                    and self.loaded_signature == self.load_signature(model, context))
+                    and self.loaded_signature == self.load_signature(model, context, parallel_slots=parallel_slots))
 
     def ensure(self, model, timeout=1800, context=None, force=False):
         """Start the server for `model` unless it already serves it; returns the seconds spent loading.
@@ -554,8 +613,9 @@ class LlamaBackend:
                 return time.monotonic()-started
             resolved_model = model_references.resolve(self.catalog, chain, model) if chain is not None and self.catalog is not None else None
             model_modules.apply(self.catalog, resolved_model or model, self.settings(model['id']))  # validate before unloading
-            use_native = bool(model.get('native_config')) and self.settings(model['id']).get('moe-tier') != 'vram'
-            prepared_native = model_modules.prepare_native(layout.load_native(model['native_config']), self.settings(model['id']), self.catalog) if use_native else None
+            native_cfg = direct_native_config(resolved_model or model)
+            use_native = bool(native_cfg) and resolve_moe_tier(model, self.settings(model['id'])) == 'moe'
+            prepared_native = model_modules.prepare_native(native_cfg, self.settings(model['id']), self.catalog) if use_native else None
             warning = self.stop()
             if warning: raise RuntimeError(warning)
             self.release()   # the DeepSeek session and the previous model give the GPU back first
@@ -637,7 +697,10 @@ class LlamaBackend:
             if model.get('qfn_mtp_module'):env['ILLAMA_QFN_MTP_MODULE']=model['qfn_mtp_module']
             env.pop('ILLAMA_EXPERT_RANK',None)
             if model.get('expert_rank_path'):env['ILLAMA_EXPERT_RANK']=model['expert_rank_path']
-            env['ILLAMA_MOE_TIER'] = str(runtime_options.get('moe-tier') or 'auto')
+            env['ILLAMA_MOE_TIER'] = normalize_moe_tier(runtime_options.get('moe-tier'))
+            fit_mib = policy.get('fit_target_mib')
+            if isinstance(fit_mib, (int, float)) and fit_mib > 0:
+                env['ILLAMA_VRAM_RESERVE_GIB'] = f'{float(fit_mib) / 1024.0:.3f}'
             pmode = runtime_options.get('prefill-mode') if runtime_options.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if runtime_options.get('prefill-async') is False else 'async-chunk')
             prefill_async = (pmode == 'async-chunk')
             env['ILLAMA_PREFILL_MODE'] = pmode
@@ -687,9 +750,10 @@ class LlamaBackend:
         model = model_modules.apply(self.catalog, model, options)
         if self.chat_context and not model.get('native_config'):   # the chat's input + output context, at most the trained one
             options['context']=min(self.chat_context,int(model.get('context_length') or self.chat_context))
-        if model.get('native_config') and options.get('moe-tier') != 'vram':
+        native_cfg = direct_native_config(model)
+        if native_cfg and resolve_moe_tier(model, options, memory) == 'moe':
             from native_backend import native_command
-            cfg=model_modules.prepare_native(layout.load_native(model['native_config']), options, self.catalog)
+            cfg=model_modules.prepare_native(native_cfg, options, self.catalog)
             return native_command(self.server,cfg,options)
         if memory is None:
             from pc_connect import host_memory
@@ -698,9 +762,11 @@ class LlamaBackend:
         # the draft model or MTP head and the copy lookup, unless the chat's model settings turned drafting off
         types=spec_types(model,options)
         drafting=bool(model.get('draft_path') or model.get('mtp')) and bool(types)
+        parallel_slots = 1 if (self.stage_args or model.get('native_config')) else max(1, min(8, int(self.chat_parallel_slots if self.chat_parallel_slots is not None else (options.get('parallel-slots') or 1))))
+        self.loaded_parallel_slots = parallel_slots
         args=server_command(model, self.server)+['-m',model['path'],'--host','127.0.0.1','--port',str(port),
               '--fit','on','-fa','auto','--jinja','--no-webui','--metrics',
-              '-np','1',   # requests reach the GPU one at a time (app_api's adapter lock): extra slots only hold memory
+              '-np',str(parallel_slots),*(['-kvu'] if parallel_slots>1 else []),
               '--fit-target',str(policy['fit_target_mib']-(policy['device_cache_mib'] if self.stage_args else 0)+(draft_reserve_mib(model,options.get('context')) if drafting else 0))]
         prefix_dir = self.data / 'prefixes'
         prefix_dir.mkdir(parents=True, exist_ok=True)
@@ -721,11 +787,22 @@ class LlamaBackend:
             ubatch = min(int(options['ubatch']), batch)
         else:
             ubatch = min(batch, 128) if (self.chain is not None and getattr(self.chain, 'head_only', False)) else batch
+            ctx_len = int(options.get('context') or 0)
+            if ctx_len >= 262144 and ubatch > 256:
+                # At 256K-512K context, QSA kq_mask/sel worst-case compute buffers scale linearly
+                # with n_ctx * n_ubatch; capping default ubatch to 256 saves ~1.3 GiB VRAM at 512K
+                # with zero decode impact.
+                ubatch = 256
         args+=['-b',str(batch),'-ub',str(ubatch)]
         if options.get('kv-cache'):
             k=KV_TYPES[options['kv-cache']];v=KV_TYPES[options.get('kv-cache-v') or options['kv-cache']]
             args+=['--cache-type-k',k,'--cache-type-v',v]
-            if drafting:args+=['--cache-type-k-draft',k,'--cache-type-v-draft',v]   # the draft's KV too (f16 otherwise)
+            if drafting:
+                # DFlash2 drafters lose acceptance rate when draft KV is quantized (RadixArk model card); keep f16 (~13 MiB).
+                if model.get('draft_arch') == 'dflash' or 'draft-dflash' in types:
+                    args+=['--cache-type-k-draft','f16','--cache-type-v-draft','f16']
+                else:
+                    args+=['--cache-type-k-draft',k,'--cache-type-v-draft',v]   # the draft's KV too (f16 otherwise)
         if drafting and model.get('draft_path'):args+=['--model-draft',model['draft_path']]   # (an MTP head is in the model file)
         if types:args+=['--spec-type',','.join(types),'--spec-draft-n-max',str(draft_max(model,options))]
         if model.get('arch') in model_references.INKLING_ARCHS and 'draft-dspark' in types:
@@ -749,6 +826,39 @@ class LlamaBackend:
         if model.get('engram_path'):args+=['--engram-file',model['engram_path']]
         if self.stage_placement and self.stage_placement.get('engram'):
             args+=['--engram-file',preset_resources.resolve_engram(self.stage_placement,'llama')[0]]
+        cp = options.get('component-placement')
+        if isinstance(cp, dict):
+            ne = cp.get('non_expert')
+            if isinstance(ne, dict):
+                layer_items = sorted(
+                    ((int(k), v) for k, v in ne.items() if k != 'all' and str(k).isdigit() and v in ('gpu', 'ram')),
+                    key=lambda kv: kv[0],
+                )
+                for l_idx, target in layer_items:
+                    dev = 'CUDA0' if target == 'gpu' else 'CPU'
+                    args += ['-ot', f'blk\\.{l_idx}\\.(?!.*_exps\\.).*={dev}']
+                if ne.get('all') in ('gpu', 'ram'):
+                    dev = 'CUDA0' if ne['all'] == 'gpu' else 'CPU'
+                    args += ['-ot', f'blk\\.\\d+\\.(?!.*_exps\\.).*={dev}']
+            if cp.get('common') in ('gpu', 'ram'):
+                dev = 'CUDA0' if cp['common'] == 'gpu' else 'CPU'
+                args += ['-ot', f'^(token_embd|output|output_norm)\\..*={dev}']
+            if cp.get('engram') in ('gpu', 'ram'):
+                dev = 'CUDA0' if cp['engram'] == 'gpu' else 'CPU'
+                args += ['-ot', f'(per_layer_token_embd|token_embd_per_layer|engram).*={dev}']
+            if cp.get('draft') in ('gpu', 'ram'):
+                dev = 'CUDA0' if cp['draft'] == 'gpu' else 'CPU'
+                if '--model-draft' in args:
+                    while '-ngld' in args:
+                        i = args.index('-ngld'); del args[i:i+2]
+                    args += ['-ngld', '99' if cp['draft'] == 'gpu' else '0']
+                if model.get('mtp'):
+                    args += ['-ot', f'mtp\\..*={dev}']
+                    trunk = model.get('n_layer') or 0
+                    total_l = model.get('file_layers') or 0
+                    if isinstance(trunk, int) and isinstance(total_l, int) and total_l > trunk > 0:
+                        for l_idx in range(trunk, total_l):
+                            args += ['-ot', f'blk\\.{l_idx}\\..*={dev}']
         return args
 
     def cache_control(self,path,body=None,timeout=120):

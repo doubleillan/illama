@@ -1,4 +1,7 @@
 #include "llama-graph.h"
+#ifdef GGML_USE_CUDA
+#include "ggml-cuda.h"
+#endif
 
 #include "llama-impl.h"
 #include "llama-model.h"
@@ -2602,6 +2605,60 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             ud = (void *) &moe_ext_model->moe_ext_layer_ctxs[(size_t) il];
         }
         ggml_tensor * args[3] = { cur_c, ids_c, wts_c };
+#ifdef GGML_USE_CUDA
+        if (moe_ext_model != nullptr && moe_ext_model->moe_ext_cuda_fn != nullptr) {
+            static const bool cuda_custom_registered = [&]() {
+                struct custom_op_params_view {
+                    ggml_custom_op_t fun;
+                    int              n_tasks;
+                    void           * userdata;
+                };
+                auto read_lctx = [](const struct ggml_tensor * t) -> const llama_model::moe_ext_layer_ctx * {
+                    if (!t || t->op != GGML_OP_CUSTOM) return nullptr;
+                    custom_op_params_view p{};
+                    std::memcpy(&p, t->op_params, sizeof(p));
+                    if (p.fun != +moe_ext_custom_op || !p.userdata) return nullptr;
+                    return static_cast<const llama_model::moe_ext_layer_ctx *>(p.userdata);
+                };
+                static const auto s_supports = +[](const struct ggml_tensor * op) -> bool {
+                    if (!op || op->op != GGML_OP_CUSTOM) return false;
+                    custom_op_params_view p{};
+                    std::memcpy(&p, op->op_params, sizeof(p));
+                    if (p.fun != +moe_ext_custom_op || !p.userdata) return false;
+                    const auto * lctx = static_cast<const llama_model::moe_ext_layer_ctx *>(p.userdata);
+                    return lctx->model && lctx->model->moe_ext_cuda_fn != nullptr;
+                };
+                static const auto s_graph_ok = +[](const struct ggml_tensor * op) -> bool {
+                    if (!op || op->op != GGML_OP_CUSTOM) return false;
+                    custom_op_params_view p{};
+                    std::memcpy(&p, op->op_params, sizeof(p));
+                    if (p.fun != +moe_ext_custom_op || !p.userdata) return false;
+                    const auto * lctx = static_cast<const llama_model::moe_ext_layer_ctx *>(p.userdata);
+                    if (!lctx->model || !lctx->model->moe_ext_cuda_graph_ok_fn) return false;
+                    return lctx->model->moe_ext_cuda_graph_ok_fn(lctx->il, (int32_t) op->ne[1], lctx->model->moe_ext_user_data);
+                };
+                static const auto s_compute = +[](struct ggml_tensor * dst, void * cuda_stream) -> bool {
+                    if (!dst || dst->op != GGML_OP_CUSTOM) return false;
+                    custom_op_params_view p{};
+                    std::memcpy(&p, dst->op_params, sizeof(p));
+                    if (p.fun != +moe_ext_custom_op || !p.userdata) return false;
+                    const auto * lctx = static_cast<const llama_model::moe_ext_layer_ctx *>(p.userdata);
+                    if (!lctx->model || !lctx->model->moe_ext_cuda_fn) return false;
+                    return lctx->model->moe_ext_cuda_fn(
+                        lctx->il, (int32_t) dst->ne[1],
+                        (const float *) dst->src[0]->data,
+                        (const int32_t *) dst->src[1]->data,
+                        (const float *) dst->src[2]->data,
+                        (float *) dst->data,
+                        cuda_stream, lctx->model->moe_ext_user_data);
+                };
+                (void) read_lctx;
+                ggml_cuda_register_custom_op(s_supports, s_graph_ok, s_compute);
+                return true;
+            }();
+            (void) cuda_custom_registered;
+        }
+#endif
         ggml_tensor * moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
                 args, 3, +moe_ext_custom_op, 1, ud);
         cb(moe_out, "ffn_moe_out", il);

@@ -383,10 +383,89 @@ def native_connection_lost(exc):
                 or last.endswith('peer disconnected; conversation must restart'))
 
 
+class _AdapterRWLock:
+    """Exclusive writer lock by default, plus keyed shared slots for concurrent llama.cpp inference."""
+    def __init__(self):
+        self._cond = threading.Condition(threading.Lock())
+        self._exclusive = False
+        self._waiting_exclusive = 0
+        self._shared = 0
+        self._shared_key = None
+
+    def acquire(self, blocking=True, timeout=-1):
+        with self._cond:
+            if not blocking:
+                if self._exclusive or self._shared > 0:
+                    return False
+                self._exclusive = True
+                return True
+            deadline = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+            self._waiting_exclusive += 1
+            try:
+                while self._exclusive or self._shared > 0:
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            return False
+                        self._cond.wait(rem)
+                    else:
+                        self._cond.wait()
+                self._exclusive = True
+                return True
+            finally:
+                self._waiting_exclusive -= 1
+
+    def release(self):
+        with self._cond:
+            if not self._exclusive:
+                raise RuntimeError('release unlocked exclusive lock')
+            self._exclusive = False
+            self._cond.notify_all()
+
+    def acquire_shared(self, blocking=True, timeout=-1, max_shared=1, key=None):
+        limit = max(1, int(max_shared or 1))
+        with self._cond:
+            def _can_enter():
+                if self._exclusive or self._waiting_exclusive > 0:
+                    return False
+                if self._shared == 0:
+                    return True
+                return self._shared < limit and (key is None or self._shared_key is None or self._shared_key == key)
+            if not blocking:
+                if not _can_enter():
+                    return False
+                self._shared += 1
+                if self._shared == 1:
+                    self._shared_key = key
+                return True
+            deadline = None if timeout is None or timeout < 0 else time.monotonic() + timeout
+            while not _can_enter():
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return False
+                    self._cond.wait(rem)
+                else:
+                    self._cond.wait()
+            self._shared += 1
+            if self._shared == 1:
+                self._shared_key = key
+            return True
+
+    def release_shared(self):
+        with self._cond:
+            if self._shared <= 0:
+                raise RuntimeError('release unlocked shared lock')
+            self._shared -= 1
+            if self._shared == 0:
+                self._shared_key = None
+            self._cond.notify_all()
+
+
 class ChatAdapter:
     def __init__(self, controller, model=MODEL_ID):
         self.app, self.model = controller, model
-        self.lock = threading.Lock()
+        self.lock = _AdapterRWLock()
         self.loaded_signature = None
 
     def info(self):
@@ -816,12 +895,30 @@ def handle_get(adapter, handler):
     except Exception as exc: failure(handler, exc)
 
 
+def _parallel_slots_for(app, entry):
+    if not isinstance(entry, dict) or entry.get('engine', 'llama') != 'llama' or entry.get('native_config') or entry.get('recipe_rows') or entry.get('recipe_base'):
+        return 1
+    try:
+        saved = int((app.local_model_settings(entry['id']) or {}).get('parallel-slots') or 0)
+        if saved > 1:
+            return max(1, min(8, saved))
+        if app.llama.status().get('model') == entry['id']:
+            return max(1, min(8, int(getattr(app.llama, 'loaded_parallel_slots', 1) or 1)))
+        return 1
+    except (TypeError, ValueError):
+        return 1
+
+
 def count_input_tokens(adapter,body):
     """Tokenize the generation input; never load weights, prefill, generate or touch KV slots."""
     if not isinstance(body,dict) or not isinstance(body.get('model'),str):raise ApiError('A model and messages are required.')
-    if not adapter.lock.acquire(blocking=False):raise ApiError('Inference is in progress.',409,'engine_busy')
+    app=adapter.app;model=body['model'];entry=app.catalog.get(model) if getattr(app,'catalog',None) else None
+    use_shared=bool(entry and entry.get('engine','llama')=='llama' and not entry.get('native_config') and model!=adapter.model)
+    if use_shared:
+        if not adapter.lock.acquire_shared(blocking=False,max_shared=64,key=model):raise ApiError('Inference is in progress.',409,'engine_busy')
+    else:
+        if not adapter.lock.acquire(blocking=False):raise ApiError('Inference is in progress.',409,'engine_busy')
     try:
-        app=adapter.app;model=body['model'];entry=app.catalog.get(model) if getattr(app,'catalog',None) else None
         # Multimodal expansion requires a separate encoder; do not run one as a side effect of counting.
         import illama_vision
         if illama_vision.sources(body.get('messages',[])):
@@ -850,7 +947,9 @@ def count_input_tokens(adapter,body):
                 size=len(tokens);limit=backend.loaded_context;source='llama.cpp'
         return {'object':'illama.input_tokens','model':model,'input_tokens':size,'method':'tokenizer',
                 'includes_template':True,'context_reserve_tokens':reserve,'context_limit_tokens':limit,'tokenizer_source':source}
-    finally:adapter.lock.release()
+    finally:
+        if use_shared:adapter.lock.release_shared()
+        else:adapter.lock.release()
 
 
 def handle_post(adapter, handler):
@@ -1066,7 +1165,7 @@ def local_models(adapter):
              'status': {'value': 'loaded' if m['id'] in (loaded, layout) else 'unloaded'},
              'reasoning_effort':model_reasoning.capabilities(m),
              'x_illama': {'engine': 'illama', 'arch': m['arch'], 'name': m['name'], 'size': m['size'],
-                          'placement': m['placement'], 'source': m['source'],
+                          'placement': m['placement'], 'source': m['source'], 'parallel_slots': _parallel_slots_for(app, m),
                           **({'preset_id': m['id']} if m['id'] in chimera_ids else {})},
              'capabilities': {'streaming': True, 'vision': local_model_vision(app, m, loaded), 'vision_sequential':True, 'tools': True,
                               **({'json':'prompt-and-validate'} if m.get('native_config') and m['id'] == PROMPT_JSON_MODEL else {})}}
@@ -1113,7 +1212,39 @@ def local_post(adapter, handler, body, control):
         if control is None and entry.get('native_config'):
             from native_backend import validate_response_format
             validate_response_format(body, entry['id'])
-        if not adapter.lock.acquire(timeout=600): raise ApiError('Another application is still using the GPU.', 429, 'engine_busy')
+        import illama_vision
+        req_slots = body.get('parallel_slots')
+        if req_slots is not None:
+            if type(req_slots) is not int or not 1 <= req_slots <= 8:
+                raise ApiError('parallel_slots must be an integer from 1 to 8.')
+        if req_slots is not None:
+            parallel_slots = 1 if (entry.get('native_config') or entry.get('recipe_rows') or entry.get('recipe_base')) else int(req_slots)
+        else:
+            parallel_slots = _parallel_slots_for(app, entry)
+        has_images = bool(illama_vision.sources(body.get('messages', []))) if control is None else False
+        use_shared = (control is None and parallel_slots > 1 and 'illama_ram_cache' not in body and not has_images)
+        context = body.get('context')
+        if context is not None and not (type(context) is int and 256 <= context <= 1048576):
+            raise ApiError('context must be an integer from 256 to 1048576.')
+        load_s = 0.0
+        if use_shared:
+            if not app.llama.matches(entry, context=context, parallel_slots=req_slots):
+                if not adapter.lock.acquire(timeout=600): raise ApiError('Another application is still using the GPU.', 429, 'engine_busy')
+                try:
+                    app.llama.chat_context = context
+                    app.llama.chat_parallel_slots = req_slots
+                    try: load_s = app.llama.ensure(entry, context=context)
+                    except RuntimeError as exc: raise ApiError(str(exc), 503, 'engine_not_ready') from None
+                finally:
+                    adapter.lock.release()
+            if not adapter.lock.acquire_shared(timeout=600, max_shared=parallel_slots, key=entry['id']):
+                raise ApiError('Another application is still using the GPU.', 429, 'engine_busy')
+            if not app.llama.matches(entry, context=context, parallel_slots=req_slots):
+                adapter.lock.release_shared()
+                use_shared = False
+                if not adapter.lock.acquire(timeout=600): raise ApiError('Another application is still using the GPU.', 429, 'engine_busy')
+        else:
+            if not adapter.lock.acquire(timeout=600): raise ApiError('Another application is still using the GPU.', 429, 'engine_busy')
         try:
             acquired = time.perf_counter()
             if control == 'unload':
@@ -1123,20 +1254,19 @@ def local_post(adapter, handler, body, control):
                     if warning:
                         raise ApiError(warning, 503, 'cleanup_pending')
                 return reply(handler, 200, {'model': entry['id'], 'loaded': False})
-            import illama_vision
             if control=='prepare-image':
                 if not illama_vision.configured(app,entry):raise ApiError('호환 비전 모듈을 선택하십시오.',400,'image_not_configured')
                 return reply(handler,200,{'model':entry['id'],'loaded':False,'ready':True,'sequential':True,'capabilities':{'vision':True}})
-            # the chat's context (input + output tokens): what a layout over stages runs with
-            context = body.get('context')
-            if context is not None and not (type(context) is int and 256 <= context <= 1048576):
-                raise ApiError('context must be an integer from 256 to 1048576.')
-            # No override means this model's saved setting, never a prior caller's context.
-            app.llama.chat_context=context
-            artifacts=illama_vision.prepare(adapter,entry,body) if control is None else ()
-            try: load_s = app.llama.ensure(entry, context=context)
-            except RuntimeError as exc: raise ApiError(str(exc), 503, 'engine_not_ready') from None
-            if control == 'load': return reply(handler, 200, {'model': entry['id'], 'loaded': True, 'load_s': load_s})
+            if not use_shared:
+                # No override means this model's saved setting, never a prior caller's context.
+                app.llama.chat_context=context
+                app.llama.chat_parallel_slots = req_slots
+                artifacts=illama_vision.prepare(adapter,entry,body) if control is None else ()
+                try: load_s = app.llama.ensure(entry, context=context)
+                except RuntimeError as exc: raise ApiError(str(exc), 503, 'engine_not_ready') from None
+                if control == 'load': return reply(handler, 200, {'model': entry['id'], 'loaded': True, 'load_s': load_s, 'parallel_slots': getattr(app.llama, 'loaded_parallel_slots', 1)})
+            else:
+                artifacts = ()
             ready = time.perf_counter()
             measurement = {'schema': 'illama.timings.v1', 'engine_source': 'illama', 'engine': 'illama',
                            'queue_ms': (acquired - started) * 1000, 'ready_wait_ms': (ready - acquired) * 1000,
@@ -1168,9 +1298,26 @@ def local_post(adapter, handler, body, control):
             continuation = None
             if body.get('illama_capture_reasoning') is True and getattr(app.llama, 'native', None) is None:
                 continuation = reasoning_cache.LlamaContinuation(app.llama, forward, entry)
+            # Normalize conflicting enable_thinking / reasoning_effort before llama.cpp Jinja rendering.
+            ctk = dict(forward.get('chat_template_kwargs') or {}) if isinstance(forward.get('chat_template_kwargs'), dict) else {}
+            eff = forward.get('reasoning_effort') or ctk.get('reasoning_effort')
+            if eff in ('none', 'off') or forward.get('enable_thinking') is False or ctk.get('enable_thinking') is False:
+                forward['enable_thinking'] = False
+                forward['thinking'] = {'type': 'disabled'}
+                forward.pop('reasoning_effort', None)
+                ctk['enable_thinking'] = False
+                ctk.pop('reasoning_effort', None)
+                forward['chat_template_kwargs'] = ctk
+            elif eff is not None and forward.get('enable_thinking') is True:
+                ctk['enable_thinking'] = True
+                ctk['reasoning_effort'] = eff
+                forward['chat_template_kwargs'] = ctk
             try: upstream = app.llama.request('/v1/chat/completions', forward)
             except urllib.error.HTTPError as exc:
-                return reply(handler, exc.code, json.loads(exc.read() or b'{}') or {'error': {'message': 'backend error'}})
+                raw_err = exc.read() or b'{}'
+                try: err_body = json.loads(raw_err)
+                except ValueError: err_body = {'error': {'message': raw_err.decode('utf-8', 'replace') or 'backend error'}}
+                return reply(handler, exc.code, err_body or {'error': {'message': 'backend error'}})
             with upstream:
                 if not body.get('stream'):
                     value = json.loads(upstream.read())
@@ -1233,6 +1380,7 @@ def local_post(adapter, handler, body, control):
                         logging.warning('Could not clear Raon managed cache live slot: %s', error)
                 if 'image_context' in locals():image_context.close()
             finally:
-                adapter.lock.release()
+                if use_shared: adapter.lock.release_shared()
+                else: adapter.lock.release()
     except Exception as exc:
         if not streaming: failure(handler, exc)

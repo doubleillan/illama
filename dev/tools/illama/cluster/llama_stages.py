@@ -125,7 +125,7 @@ def stage_rows(model, rows, kind='llama', moe_tier=None):
     for r in rows:
         place = r.get('args')
         if not place:
-            if moe_tier in ('tier', 'vram') or any(k in r for k in ('structure','expert_placement','engram','expert_rank','execution_settings')):
+            if moe_tier in ('moe', 'dense', 'tier', 'vram') or any(k in r for k in ('structure','expert_placement','engram','expert_rank','execution_settings')):
                 from engines import gguf_header
                 target_path = r.get('path') or model
                 place=preset_resources.quote_args(preset_resources.llama_row_args(r,gguf_header(target_path) or {},target_path,moe_tier=moe_tier))

@@ -200,9 +200,12 @@ if(TARGET moe_generate)
     # Keep its main symbol local to this entry, so `illama illama ...` is a direct call,
     # never a launch of the old illama.exe. Existing core/kernels are linked once.
     if(ILLAMA_WITH_LLAMA AND TARGET illama-native)
-        add_library(illama_native_driver OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/program/generate.cpp)
-        target_include_directories(illama_native_driver PRIVATE ${_illama_dir} ${CMAKE_CURRENT_SOURCE_DIR}/engine/include ${_illama_gpu_include_directories})
-        target_compile_definitions(illama_native_driver PRIVATE main=illama_native_main)
+        add_library(illama_native_driver OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/program/generate.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/src/core/dflash_bridge.cpp)
+        target_include_directories(illama_native_driver PRIVATE ${_illama_dir} ${CMAKE_CURRENT_SOURCE_DIR}/engine/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/engine/deps/illama/include ${CMAKE_CURRENT_SOURCE_DIR}/engine/deps/illama/ggml/include
+            ${_illama_gpu_include_directories})
+        target_compile_definitions(illama_native_driver PRIVATE main=illama_native_main ILLAMA_WITH_LLAMA=1)
         target_link_libraries(illama_native_driver PRIVATE $<TARGET_PROPERTY:illama-native,LINK_LIBRARIES>)
         target_sources(illama PRIVATE $<TARGET_OBJECTS:illama_native_driver>)
         target_link_libraries(illama PRIVATE $<TARGET_PROPERTY:illama-native,LINK_LIBRARIES>)
