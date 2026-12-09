@@ -466,6 +466,7 @@ class LlamaBackend:
         self.loaded_signature = None
         self.last_load_error = None
         self.pending_cleanup = []
+        self.busy = False
 
     def status(self):
         # no lock: a load holds it for minutes, and the chat's model list (and so its chat list) would wait for it

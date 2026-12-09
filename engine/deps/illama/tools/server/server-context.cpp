@@ -1226,7 +1226,9 @@ private:
                 const size_t free=available();
                 if(!free||free<floor||tgt+dft+extra>free-floor)
                     throw std::runtime_error("RAM floor refused; previous image retained");
-                actor_ram_image next;next.storage_override=override;next.target.resize(tgt);next.draft.resize(dft);
+                actor_ram_image next;next.storage_override=override;
+                if(previous!=actor_ram.end()){next.target=std::move(previous->second.target);next.draft=std::move(previous->second.draft);}
+                next.target.resize(tgt);next.draft.resize(dft);
                 if(llama_state_seq_get_data_ext(ctx_tgt,next.target.data(),tgt,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE)!=tgt)
                     throw std::runtime_error("Unable to capture target state");
                 if(ctx_dft&&llama_state_seq_get_data_ext(ctx_dft,next.draft.data(),dft,slot.id,LLAMA_STATE_SEQ_FLAGS_NONE)!=dft)

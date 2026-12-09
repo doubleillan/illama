@@ -1312,6 +1312,7 @@ def local_post(adapter, handler, body, control):
                 ctk['enable_thinking'] = True
                 ctk['reasoning_effort'] = eff
                 forward['chat_template_kwargs'] = ctk
+            app.llama.busy = True
             try: upstream = app.llama.request('/v1/chat/completions', forward)
             except urllib.error.HTTPError as exc:
                 raw_err = exc.read() or b'{}'
@@ -1371,6 +1372,7 @@ def local_post(adapter, handler, body, control):
                 if pending_event:
                     handler.wfile.write(('\n'.join(pending_event) + '\n\n').encode()); handler.wfile.flush()
         finally:
+            app.llama.busy = False
             try:
                 if locals().get('clear_managed_live_slot'):
                     try:
