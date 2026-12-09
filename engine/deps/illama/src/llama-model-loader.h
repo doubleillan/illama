@@ -39,8 +39,14 @@ struct llama_model_loader {
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             if (tensor->type == GGML_TYPE_I8 && std::strcmp(ggml_get_name(tensor), "per_layer_token_embd.weight") == 0) {
-                const int64_t fmt = gguf_find_key(gguf_ctx, "strata.ple.format");
-                const int64_t scale = gguf_find_key(gguf_ctx, "strata.ple.scale");
+                int64_t fmt = gguf_find_key(gguf_ctx, "illama.ple.format");
+                if (fmt < 0) {
+                    fmt = gguf_find_key(gguf_ctx, "strata.ple.format");
+                }
+                int64_t scale = gguf_find_key(gguf_ctx, "illama.ple.scale");
+                if (scale < 0) {
+                    scale = gguf_find_key(gguf_ctx, "strata.ple.scale");
+                }
                 if (fmt < 0 || gguf_get_kv_type(gguf_ctx, fmt) != GGUF_TYPE_STRING ||
                     std::strcmp(gguf_get_val_str(gguf_ctx, fmt), "f8_e4m3") != 0 ||
                     scale < 0 || gguf_get_kv_type(gguf_ctx, scale) != GGUF_TYPE_FLOAT32) {
