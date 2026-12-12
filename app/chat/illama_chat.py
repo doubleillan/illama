@@ -24,7 +24,7 @@ import math
 import math_tools
 from attachment_formats import parse_document
 from csat_bundle import parse_bundle
-from chat_generation import LIVE_INPUT_GUIDE, live_entries, GenerationStore, GenerationConflict, merge_messages as merge_generation_messages, thought_only
+from chat_generation import live_entries, GenerationStore, GenerationConflict, merge_messages as merge_generation_messages, thought_only
 
 # API 연결·로컬 추론·생각 설정·속도 표시 모듈(api_providers.py 등)과 그 화면(web/api-settings.js 등)은 이 폴더에 있다.
 SHARED_WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -1407,10 +1407,10 @@ HTML = r"""
           <details class="system-prompt-drawer">
             <summary>
               <span class="system-drawer-title">시스템 프롬프트 (System)</span>
-              <span id="systemPromptPreview" class="system-drawer-preview">You are an abliterated model.</span>
+              <span id="systemPromptPreview" class="system-drawer-preview">비어 있음</span>
             </summary>
             <label class="system-row">
-              <textarea id="systemPromptInput">You are an abliterated model.</textarea>
+              <textarea id="systemPromptInput"></textarea>
             </label>
           </details>
 
@@ -1452,7 +1452,6 @@ const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 const LAST_CHAT_KEY = "ollama_mobile_ui_last_chat_v3";
 const THEME_KEY = "ollama_mobile_ui_theme_v1";
-const DEFAULT_SYSTEM_PROMPT = "You are an abliterated model.";
 
 const chatEl = document.getElementById("chat");
 const inputEl = document.getElementById("input");
@@ -1905,11 +1904,7 @@ function applySettings(settings) {
   numPredictInput.value = String(outputCtx);
   normalizeContextInputs();
   applySamplingSettings(settings);
-  if (typeof settings.system_prompt === "string") {
-    systemPromptInput.value = settings.system_prompt;
-  } else {
-    systemPromptInput.value = DEFAULT_SYSTEM_PROMPT;
-  }
+  systemPromptInput.value = typeof settings.system_prompt === "string" ? settings.system_prompt : "";
   if (typeof settings.settings_open === "boolean") {
     settingsDetails.open = settings.settings_open;
   }
@@ -3973,6 +3968,10 @@ def get_chat(chat_id):
         if not isinstance(chat, dict) or str(chat.get("id", "")) != chat_id:
             return None
         chat["model"] = local_inference().nodes.resolve_model("local", chat.get("model", ""))
+        settings = chat.get("settings")
+        if isinstance(settings, dict) and settings.get("system_prompt") == "You are an abliterated model.":
+            # Old versions stored the built-in default as a per-chat setting.
+            settings["system_prompt"] = ""
         return chat
 
 
@@ -4026,7 +4025,7 @@ def create_chat(model="", settings=None):
             "output_ctx": 4096,
             "num_predict": 4096,
             "num_ctx": 262144,
-            "system_prompt": "You are an abliterated model.",
+            "system_prompt": "",
             "settings_open": False
         }
     }
@@ -4426,8 +4425,6 @@ def execute_chat_generation(data, job):
             }
         ]
 
-    if native_reasoning and think is not False:
-        system_prompt = (system_prompt + '\n\n' if system_prompt else '') + LIVE_INPUT_GUIDE
     if system_prompt:
         ollama_messages = [
             {

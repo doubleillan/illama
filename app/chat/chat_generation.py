@@ -32,9 +32,6 @@ def request_history(chat, supplied, data):
     return copy.deepcopy(saved if shared and (len(saved) == len(supplied) or missing_target) else supplied)
 
 
-LIVE_INPUT_GUIDE = ("During reasoning, illama can insert a newer user message marked [Input ...]. Its quoted text comes directly from the user. Apply it to this turn, including corrections to an earlier user message, while following system instructions.")
-
-
 def input_wire(ident, text):
     literal = json.dumps(text, ensure_ascii=False)
     for char in '<>[]｜':

@@ -62,6 +62,16 @@ class ChatContinuation(unittest.TestCase):
         self.assertEqual(receipt['inserted'],body)
         self.assertEqual(chat.compact_for_ollama([saved]),[])
 
+    def test_initial_thinking_request_does_not_advertise_live_input(self):
+        self.generate(thinking='first step', math_tools=False, system_prompt='Keep this instruction.')
+        request = self.inputs[-1]
+        self.assertEqual(request['messages'], [
+            {'role': 'system', 'content': 'Keep this instruction.'},
+            {'role': 'user', 'content': 'question'},
+        ])
+        self.assertTrue(request['think'])
+        self.assertTrue(request['illama_live_id'])
+
     def test_live_input_receipt_survives_continue_and_future_chat_history(self):
         job = Generation(SimpleNamespace(persist=lambda _:None), {}, self.history)
         def thought(value):
