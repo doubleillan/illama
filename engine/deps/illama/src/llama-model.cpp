@@ -2464,7 +2464,9 @@ void llama_model_base::load_tensors_hadamard() {
 }
 
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
-    if (params.skip_routed_experts &&
+    // The external expert tier owns only trunk layers. The draft context
+    // runs its NextN experts from the attached MTP block, not that tier.
+    if (params.skip_routed_experts && tn.bid >= 0 && (uint32_t) tn.bid < hparams.n_layer() &&
             (tn.tensor == LLM_TENSOR_FFN_GATE_EXPS ||
              tn.tensor == LLM_TENSOR_FFN_UP_EXPS ||
              tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS ||
