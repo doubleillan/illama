@@ -1740,6 +1740,7 @@ struct ServeMoeTier {
     int32_t layer_hi = 0;
     bool is_mixed = false;
     bool seeded = false;
+    std::mutex placement_mutex; // Keep the HTTP activity snapshot out of a tier swap.
 
     static bool is_mixed_gguf(const std::string & p) {
         try {
@@ -2020,6 +2021,7 @@ bool serve_moe_move_experts(void * handle, int32_t layer, const int32_t * expert
         if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "IllamaMoeTier not initialized");
         return false;
     }
+    std::lock_guard lock(s->placement_mutex);
     std::string err;
     if (target_tier == 3) {
         if (!experts || n_experts < 3) {
@@ -2047,6 +2049,7 @@ void serve_moe_set_lru_policy(void * handle, int32_t win, int32_t min_miss, bool
 bool serve_moe_activity_snapshot(void * handle, void (*emit)(const char * data, size_t len, void * user), void * user) {
     auto * s = static_cast<ServeMoeTier *>(handle);
     if (!s || !s->tier || !emit) return false;
+    std::lock_guard lock(s->placement_mutex);
     const auto & tier = *s->tier;
     const auto & geom = tier.geom();
     const int64_t NL = geom.n_layers;
@@ -2092,6 +2095,13 @@ bool serve_moe_activity_snapshot(void * handle, void (*emit)(const char * data, 
     return true;
 }
 
+void serve_moe_after_decode(void * handle) {
+    auto * s = static_cast<ServeMoeTier *>(handle);
+    if (!s || !s->tier) return;
+    std::lock_guard lock(s->placement_mutex);
+    s->tier->rebalance_direct_decode();
+}
+
 void serve_moe_detach(void * handle) {
     auto * s = static_cast<ServeMoeTier *>(handle);
     if (!s) return;
@@ -2111,6 +2121,7 @@ void register_serve_moe_hooks() {
     hooks.set_lru_policy    = serve_moe_set_lru_policy;
     hooks.activity_snapshot = serve_moe_activity_snapshot;
     hooks.detach            = serve_moe_detach;
+    hooks.after_decode      = serve_moe_after_decode;
     llama_set_serve_moe_hooks(&hooks);
 #endif
 }

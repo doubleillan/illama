@@ -425,6 +425,9 @@ struct Gpu {
     size_t d_xq_bytes = 0, d_scratch_bytes = 0;
     uint64_t* d_exp_ptr = nullptr;      ///< [n_layers * n_experts] device slot pointers for zero-sync GPU direct path
     uint32_t* d_recent_freq = nullptr;  ///< [n_layers * n_experts] device routing call counters (CUDA Graph safe)
+    int direct_rebalance_passes = 0;
+    std::vector<uint32_t> direct_previous_freq;
+    std::vector<uint32_t> direct_window_freq;
     mutable cudaStream_t s_telemetry = nullptr;  ///< non-blocking DMA stream for live UI telemetry (never stalls compute)
     mutable cudaEvent_t ev_telemetry = nullptr;
     mutable bool telemetry_in_flight = false;
@@ -8521,6 +8524,126 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
     }
     sync_vram_direct_table(im);
     return true;
+#endif
+}
+
+void IllamaMoeTier::rebalance_direct_decode() {
+#if defined(ILLAMA_MOE_CUDA)
+    MoeMoeImpl& im = *im_;
+    if (!im.inited || !im.gpu || !im.cfg.vram_lru || im.cfg.cpu_only || im.cfg.no_cache || im.remote) return;
+    Gpu& gp = *im.gpu;
+    if (!gp.cache || !gp.d_recent_freq || gp.direct_rebalance_passes < 0 ||
+        std::find(gp.direct_layers.begin(), gp.direct_layers.end(), 2) == gp.direct_layers.end()) return;
+
+    // Sample a recent window, not lifetime popularity. Keep PCIe copies and
+    // synchronization out of the per-layer dispatch and CUDA Graph capture.
+    constexpr int decode_passes_per_window = 32;
+    constexpr int max_swaps_per_layer = 2;
+    if (++gp.direct_rebalance_passes < decode_passes_per_window) return;
+    gp.direct_rebalance_passes = 0;
+    if (im.rebal && !im.rebal->inflight.empty()) return;
+
+    const int64_t nx = im.g.n_experts;
+    const size_t count = (size_t) (im.g.n_layers * nx);
+    gp.direct_window_freq.resize(count);
+    gp.direct_previous_freq.resize(count, 0);
+    if (cudaSetDevice(im.cfg.cuda_device) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+        cudaMemcpy(gp.direct_window_freq.data(), gp.d_recent_freq, count * sizeof(uint32_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        gp.direct_rebalance_passes = -1;
+        std::fprintf(stderr, "illama_moe: direct decode rebalance disabled: CUDA counter read failed\n");
+        return;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t current = gp.direct_window_freq[i];
+        gp.direct_window_freq[i] = current - gp.direct_previous_freq[i]; // unsigned wrap is intentional
+        gp.direct_previous_freq[i] = current;
+    }
+
+    const uint32_t threshold = (uint32_t) std::max(1, im.cfg.lru_min_miss);
+    std::vector<int32_t> hot;
+    std::vector<int32_t> cold;
+    hot.reserve((size_t) nx);
+    cold.reserve((size_t) nx);
+    std::vector<uint8_t> old_weights;
+    int swaps = 0;
+    for (int64_t layer = 0; layer < im.g.n_layers; ++layer) {
+        if (gp.direct_layers[(size_t) layer] != 2 || im.layer_slot_limits.contains(layer)) continue;
+        const size_t base = (size_t) (layer * nx);
+        const uint32_t* freq = gp.direct_window_freq.data() + base;
+        hot.clear();
+        cold.clear();
+        for (int32_t e = 0; e < nx; ++e) {
+            if (gp.cache->slot_of(layer, e) >= 0) cold.push_back(e);
+            else if (freq[e] >= threshold && gp.arena.ptr(layer, e)) hot.push_back(e);
+        }
+        std::sort(hot.begin(), hot.end(), [&](int32_t a, int32_t b) {
+            return freq[a] != freq[b] ? freq[a] > freq[b] : a < b;
+        });
+        std::sort(cold.begin(), cold.end(), [&](int32_t a, int32_t b) {
+            return freq[a] != freq[b] ? freq[a] < freq[b] : a < b;
+        });
+        const int pairs = std::min<int>(max_swaps_per_layer, (int) std::min(hot.size(), cold.size()));
+        int layer_swaps = 0;
+        for (int i = 0; i < pairs; ++i) {
+            const int32_t promote = hot[(size_t) i];
+            const int32_t evict = cold[(size_t) i];
+            if (freq[promote] <= freq[evict] || freq[promote] - freq[evict] < threshold) break;
+            const size_t bytes = (size_t) expert_bytes(layer, promote);
+            if (bytes == 0 || bytes != (size_t) expert_bytes(layer, evict)) continue;
+            const int32_t slot = gp.cache->slot_of(layer, evict);
+            if (bytes > (size_t) gp.cache->slot_capacity(slot)) continue;
+            const int32_t ram_slot = gp.arena.slot_of[base + (size_t) promote];
+            auto* ram = gp.arena.slot_ptr(ram_slot);
+            auto* vram = gp.cache->device_slot(slot);
+
+            // Swap only equal-size RAM/VRAM slots. Keep the old VRAM bytes
+            // until the replacement copy has completed; never write to disk.
+            old_weights.resize(bytes);
+            if (cudaMemcpy(old_weights.data(), vram, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                gp.direct_rebalance_passes = -1;
+                break;
+            }
+            const auto write_vram = [&](const uint8_t* src) {
+                return cudaMemcpyAsync(vram, src, bytes, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
+                       cudaStreamSynchronize(gp.s) == cudaSuccess;
+            };
+            if (!write_vram(ram)) {
+                if (!write_vram(old_weights.data())) {
+                    std::fputs("illama_moe: failed to restore VRAM weights after automatic swap\n", stderr);
+                    std::abort(); // In-flight graph allocations must not serve corrupted weights.
+                }
+                gp.direct_rebalance_passes = -1;
+                break;
+            }
+            im.pf_n = 0; // Prefetch metadata predates the new residency.
+            std::memcpy(ram, old_weights.data(), bytes);
+            gp.cache->replace(layer, evict, promote);
+            gp.arena.slot_of[base + (size_t) promote] = -1;
+            gp.arena.slot_of[base + (size_t) evict] = ram_slot;
+            if (!im.vlast.empty()) im.vlast[base + (size_t) promote] = ++im.tick;
+            if (!im.last_use.empty()) im.last_use[base + (size_t) evict] = im.tick;
+            ++layer_swaps;
+        }
+        if (layer_swaps > 0) {
+            // Graphs reference the table allocation, not the individual pointers.
+            try {
+                sync_vram_direct_table(im, layer);
+            } catch (...) {
+                gp.direct_layers.clear();
+            }
+            if (gp.direct_layers.empty() || gp.direct_layers[(size_t) layer] != 2) {
+                std::fputs("illama_moe: failed to publish updated pointers after automatic swap\n", stderr);
+                std::abort(); // A cached graph may still reference the stale table.
+            }
+            swaps += layer_swaps;
+        }
+        if (gp.direct_rebalance_passes < 0) {
+            std::fprintf(stderr, "illama_moe: direct decode rebalance disabled: CUDA weight copy failed\n");
+            break;
+        }
+    }
+    if (swaps > 0) std::fprintf(stderr, "illama_moe: direct decode rebalance: vram_swaps=%d\n", swaps);
 #endif
 }
 

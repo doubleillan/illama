@@ -1254,6 +1254,7 @@ extern "C" {
         void   (*set_lru_policy) (void * handle, int32_t win, int32_t min_miss, bool cpu_first);
         bool   (*activity_snapshot)(void * handle, void (*emit)(const char * data, size_t len, void * user), void * user);
         void   (*detach)         (void * handle);
+        void   (*after_decode)   (void * handle); // Server thread, after target context synchronization.
     };
     LLAMA_API void llama_set_serve_moe_hooks(const struct llama_serve_moe_hooks * hooks);
     LLAMA_API const struct llama_serve_moe_hooks * llama_get_serve_moe_hooks(void);

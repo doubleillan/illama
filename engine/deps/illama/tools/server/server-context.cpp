@@ -4794,8 +4794,10 @@ private:
         }
 
         bool has_output = false;
+        bool has_generation = false;
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
+            has_generation |= !batch.tokens[i].is_prompt;
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding
@@ -4858,6 +4860,13 @@ private:
             return false; // retry with the updated n_batch
         } else {
             // success, apply batch metrics
+            if (has_output && has_generation) {
+                if (void * moe_h = llama_get_serve_moe_handle()) {
+                    if (const auto * hooks = llama_get_serve_moe_hooks(); hooks && hooks->after_decode) {
+                        hooks->after_decode(moe_h);
+                    }
+                }
+            }
             metrics_post_decode(off, batch.view.size(), has_output);
         }
 

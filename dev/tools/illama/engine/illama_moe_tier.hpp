@@ -602,6 +602,8 @@ public:
     std::pair<int, int> lru_policy() const;
     bool lru_cpu_first() const;
     std::vector<uint32_t> recent_frequency(int64_t layer) const;
+    // Adapt CUDA direct-path residency between synchronized standalone decode passes.
+    void rebalance_direct_decode();
     /// Non-blocking snapshot of recent routing counts for all [n_layers * n_experts].
     /// Uses a dedicated cudaStreamNonBlocking copy stream so it never stalls the compute stream.
     std::vector<uint32_t> recent_frequency_all_nonblocking() const;
