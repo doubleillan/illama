@@ -109,13 +109,18 @@ class Worker:
     def start(self,body):
         sid=session_id(body)
         with self.guard:
-            if self.alive() or self.app.stages.active() or self.app.llama.status()['model'] or self.app.active():
+            if self.app.active() or self.app.llama.chain is not None:
                 raise RuntimeError('이 작업기에서 다른 모델을 사용 중입니다.')
             model=self.preflight(body)
             chain=EmbeddedHead(self.app,body,model['id'])
             if chain.rows[-1]['model']!=model['id']:raise ValueError('출력 모델과 마지막 구간이 일치하지 않습니다.')
             opts=safe_settings(body['settings'])
             ctx=opts['context']
+            # The worker endpoint holds the exclusive API lock. A local model
+            # may still be resident after its last request, but cannot be generating.
+            warning = self.app.llama.stop()
+            if warning:
+                raise RuntimeError(warning)
             backend=engines.LlamaBackend(self.app.data/'preset-head',server=self.app.llama.server,
                         settings=lambda _:opts,chain=lambda _:chain)
             self.backend,self.session=backend,sid
