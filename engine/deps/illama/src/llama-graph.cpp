@@ -2659,8 +2659,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             (void) cuda_custom_registered;
         }
 #endif
+        ggml_custom_op_t dispatch = +moe_ext_custom_op;
+        // A hybrid verify batch groups misses on the host. Schedule its host
+        // callback explicitly so the surrounding CUDA graphs can still replay.
+        // The CUDA backend recognizes the device callback by function identity.
+        if (ud && n_tokens > 1 && hparams.stage_split() && moe_ext_model->moe_ext_cuda_graph_ok_fn &&
+                !moe_ext_model->moe_ext_cuda_graph_ok_fn(il, (int32_t) n_tokens, moe_ext_model->moe_ext_user_data)) {
+            dispatch = +[](ggml_tensor * dst, int ith, int nth, void * data) {
+                moe_ext_custom_op(dst, ith, nth, data);
+            };
+        }
         ggml_tensor * moe_out = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 1, 1,
-                args, 3, +moe_ext_custom_op, 1, ud);
+                args, 3, dispatch, 1, ud);
         cb(moe_out, "ffn_moe_out", il);
         return moe_out;
     }

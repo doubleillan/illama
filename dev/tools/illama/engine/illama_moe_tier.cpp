@@ -431,7 +431,7 @@ struct Gpu {
     mutable uint32_t* h_recent_freq = nullptr;   ///< pinned host bounce for s_telemetry
     mutable size_t h_recent_freq_cap = 0;
     mutable std::vector<uint32_t> h_recent_last;
-    std::vector<uint8_t> all_vram;      ///< [n_layers] 1 when every expert of layer l is VRAM-resident (CUDA Graph safe)
+    std::vector<uint8_t> direct_layers; ///< 0 = incomplete, 1 = all VRAM, 2 = VRAM + mapped RAM
     cudaEvent_t ev[4] = {};
     void* d_pf = nullptr;         ///< kMaxPf staging slots, one expert blob each
     cudaStream_t s_pf = nullptr;  ///< the prefetch stream (never the main one: the DMAs run under the dense work)
@@ -2483,12 +2483,15 @@ void IllamaMoeTier::set_cache_enabled(bool on) {
 }
 
 #if defined(ILLAMA_MOE_CUDA)
-static void sync_vram_direct_table(MoeMoeImpl& im) {
+static void sync_vram_direct_table(MoeMoeImpl& im, int64_t changed_layer = -1) {
     if (!im.gpu || im.cfg.cpu_only) return;
     Gpu& gp = *im.gpu;
     const int64_t NL = im.g.n_layers;
     const int64_t NX = im.g.n_experts;
-    gp.all_vram.assign((size_t) NL, 0);
+    const bool partial = changed_layer >= 0 && changed_layer < NL && gp.d_exp_ptr &&
+                         gp.direct_layers.size() == (size_t) NL;
+    if (partial) gp.direct_layers[(size_t) changed_layer] = 0;
+    else gp.direct_layers.assign((size_t) NL, 0);
     if (!gp.cache || NL <= 0 || NX <= 0 || im.g.per_expert() || im.remote) return;
     const size_t total = (size_t) (NL * NX);
     if (!gp.d_exp_ptr) {
@@ -2504,20 +2507,23 @@ static void sync_vram_direct_table(MoeMoeImpl& im) {
             gp.d_recent_freq = nullptr;
         }
     }
-    std::vector<uint64_t> h_ptrs(total, 0ULL);
+    const int64_t first = partial ? changed_layer : 0;
+    const int64_t end = partial ? first + 1 : NL;
+    std::vector<uint64_t> h_ptrs((size_t) ((end - first) * NX), 0ULL);
     int64_t uva_ram_mapped = 0;
-    for (int64_t l = 0; l < NL; ++l) {
+    for (int64_t l = first; l < end; ++l) {
         if (!im.g.routed(l)) continue;
+        const auto mapped_before = uva_ram_mapped;
         bool full = true;
         for (int64_t e = 0; e < NX; ++e) {
             const int32_t s = gp.cache->slot_of(l, e);
             if (s >= 0) {
-                h_ptrs[(size_t) (l * NX + e)] = (uint64_t) (uintptr_t) gp.cache->device_slot(s);
+                h_ptrs[(size_t) ((l - first) * NX + e)] = (uint64_t) (uintptr_t) gp.cache->device_slot(s);
             } else if (gp.arena.pinned) {
                 const uint8_t* hptr = gp.arena.ptr(l, e);
                 void* dptr = nullptr;
                 if (hptr && cudaHostGetDevicePointer(&dptr, (void*) hptr, 0) == cudaSuccess && dptr) {
-                    h_ptrs[(size_t) (l * NX + e)] = (uint64_t) (uintptr_t) dptr;
+                    h_ptrs[(size_t) ((l - first) * NX + e)] = (uint64_t) (uintptr_t) dptr;
                     ++uva_ram_mapped;
                 } else {
                     if (hptr) (void) cudaGetLastError();
@@ -2527,14 +2533,21 @@ static void sync_vram_direct_table(MoeMoeImpl& im) {
                 full = false;
             }
         }
-        gp.all_vram[(size_t) l] = full ? 1 : 0;
+        gp.direct_layers[(size_t) l] = !full ? 0 : (mapped_before == uva_ram_mapped ? 1 : 2);
     }
-    if (uva_ram_mapped > 0) {
+    if (!partial && uva_ram_mapped > 0) {
         std::fprintf(stderr, "illama_moe: mapped %lld pinned-RAM experts via UVA for CUDA Graph continuity\n",
                      (long long) uva_ram_mapped);
         std::fflush(stderr);
     }
-    cudaMemcpy(gp.d_exp_ptr, h_ptrs.data(), total * sizeof(uint64_t), cudaMemcpyHostToDevice);
+    // Replays read the same device table on a different, non-blocking stream.
+    // Never advertise a partial or stale upload as graph-safe.
+    if (cudaMemcpyAsync(gp.d_exp_ptr + first * NX, h_ptrs.data(), h_ptrs.size() * sizeof(uint64_t),
+                        cudaMemcpyHostToDevice, gp.s) != cudaSuccess ||
+        cudaStreamSynchronize(gp.s) != cudaSuccess) {
+        gp.direct_layers.clear();
+        std::fprintf(stderr, "illama_moe: expert pointer upload failed, disabling direct dispatch\n");
+    }
 }
 #endif
 
@@ -4005,7 +4018,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
                              lru_dem[i] < 0 ? "-" : ok_a ? "ok" : "BAD", (long long) n_ok, (long long) n_bad);
         }
     }
-    if (n_lru > 0) sync_vram_direct_table(im);
+    if (n_lru > 0) sync_vram_direct_table(im, layer);
     mark(4);
     float ms = 0;
     // cudaEventElapsedTime on an event that has not yet completed returns cudaErrorNotReady, so these need the
@@ -4877,6 +4890,8 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             }
         }
     }
+    // The next single-token replay uses the same device table after a swap.
+    if (n_lru > 0 && !im.g.per_expert()) sync_vram_direct_table(im, layer);
     // ---- admission of the distinct misses (the pre-LRU rule; uniform blob sizes only) ----
     if (!lru && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
         for (int u = 0; u < nu; ++u) {
@@ -6002,8 +6017,12 @@ bool IllamaMoeTier::can_cuda_graph(int64_t layer, int nt) const {
     if (nt < 1 || nt > kMaxTok || im_->g.per_expert() || im_->remote) return false;
     if (layer < 0 || layer >= im_->g.n_layers || !im_->g.routed(layer)) return false;
     const Gpu& gp = *im_->gpu;
-    return gp.d_exp_ptr != nullptr && !gp.gll.empty() &&
-           (size_t) layer < gp.all_vram.size() && gp.all_vram[(size_t) layer] != 0;
+    if (!gp.d_exp_ptr || gp.gll.empty() || (size_t) layer >= gp.direct_layers.size()) return false;
+    const auto placement = gp.direct_layers[(size_t) layer];
+    // A verify batch can route several rows to the same expert. The hybrid path
+    // groups these rows to avoid repeated weight reads across PCIe.
+    // A single row can use mapped RAM directly.
+    return placement == 1 || (placement == 2 && (nt == 1 || !im_->cfg.hybrid_verify));
 #else
     (void) layer; (void) nt;
     return false;
@@ -6020,7 +6039,7 @@ bool IllamaMoeTier::run_cuda_stream(int64_t layer, int nt, const float* dev_x, c
     const int64_t H = im_->g.n_embd;
     const int64_t K = im_->g.top_k;
     const int64_t NX = im_->g.n_experts;
-    // Fast path: 100% VRAM-resident uniform layer, single-token decode or DFlash2 verify (1..kMaxTok) -> pure GPU on caller's stream (CUDA Graph safe!)
+    // All experts are device-addressable (VRAM or mapped pinned RAM).
     if (can_cuda_graph(layer, nt)) {
         static const bool use_mmvq = [] {
             const char* e = std::getenv("ILLAMA_MOE_NO_MMVQ");
@@ -6151,7 +6170,9 @@ bool IllamaMoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const f
         return true;
     }
 #if defined(ILLAMA_MOE_CUDA)
-    if (im_->g.per_expert()) {   // D3: the batched per-class path; per-token only if it declines (a q2 class)
+    // Use grouped transfers and LRU admission for mapped stage experts too.
+    if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
+                                 im_->gpu->direct_layers[(size_t) layer] == 2)) {
         if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, out, nullptr)) return true;
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
         for (int t = 0; t < nt; ++t)
@@ -6182,7 +6203,8 @@ bool IllamaMoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, 
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->cfg.cpu_only) {
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
-        if (im_->g.per_expert()) {
+        if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
+                                     im_->gpu->direct_layers[(size_t) layer] == 2)) {
             if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, nullptr, out_dev)) return true;
             for (int t = 0; t < nt; ++t)   // per-expert fallback (a q2 class): per-token run_to_dev, NOT gpu_run_n
                 if (!run_to_dev(layer, ids + t * K, w + t * K, x + (size_t) t * H,
@@ -6219,7 +6241,7 @@ const std::vector<int64_t>& IllamaMoeTier::saliency_count() const { return im_->
 void IllamaMoeTier::release_cache() {
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->gpu || !im_->gpu->cache) return;
-    im_->gpu->all_vram.clear();
+    im_->gpu->direct_layers.clear();
     cudaDeviceSynchronize();   // no copy or kernel may still read a slot
     // warm_reseed (ILLAMA_WARM_RESEED=1 = on; OFF by default until it shows an effect): before the slots go, record
     // what held them and when it was last used.  The seed after this release puts those experts back first, so a
@@ -6554,11 +6576,13 @@ int64_t IllamaMoeTier::shrink_cache_for(int64_t need_bytes, std::string& err) {
             if (sl >= keep) gone.push_back({sl, (int32_t) l, (int32_t) e});
         }
     std::sort(gone.begin(), gone.end());
+    im_->gpu->direct_layers.clear();
     const int64_t n = c.evict_from(keep);
     if (!c.shrink(keep_boundary, err)) return -1;
     im_->admitted = im_->admitted > n ? im_->admitted - n : 0;
     im_->pf_n = 0;   // staged prefetches may point at evicted experts' slots
     im_->shrunk = std::move(gone);
+    if (im_->shrunk.empty()) sync_vram_direct_table(*im_);
     return n;
 #else
     (void) need_bytes; (void) err;
@@ -6599,6 +6623,8 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
     };
     // Pressure recovery must not read a new ranked working set from disk.
     // Keep the current prefix, including experts admitted by runtime replacement.
+    // Invalidate before unregistering pages, including on failed/partial shrink.
+    im_->gpu->direct_layers.clear();
     drop(k);
     im_->pf_n = 0;   // staged prefetches may name a dropped expert
     std::string why;
@@ -6610,6 +6636,7 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
         }
         a.base = a.owner->base;
         a.backing = "pinned (" + a.owner->note + ")";
+        sync_vram_direct_table(*im_);
         return (int64_t) (before - a.bytes);
     }
     if (!a.owner->shrink(a.bytes, why)) {
@@ -6623,6 +6650,7 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
         err = why;
         return -1;
     }
+    sync_vram_direct_table(*im_);
     return (int64_t) (before - a.bytes);
 #else
     (void) keep_bytes;
@@ -6721,6 +6749,7 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
     im_->pf_n = 0;
     std::vector<uint8_t*> dst_ptrs;
     size_t old_segs = o.segments.size();
+    im_->gpu->direct_layers.clear();
 
     if (o.segmented) {
         const uint64_t seg_sz = o.segment_bytes;
@@ -6860,6 +6889,7 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
         }
     }
     a.file_tier = ft;
+    sync_vram_direct_table(*im_);
     return (int64_t) (a.bytes - before);
 #else
     (void) target_bytes;
@@ -6940,6 +6970,7 @@ int64_t IllamaMoeTier::regrow_cache(std::string& err) {
         std::fprintf(stderr, "[keep-chk] %lld refilled slots checked, %lld bad\n", (long long) n, (long long) bad);
     }
     im_->admitted += added;
+    sync_vram_direct_table(*im_);
     std::fprintf(stderr, "serve: cache regrown: %lld experts back (%zu from the file) in %.0f ms\n", (long long) added,
                  fjobs.size(), now_ms() - t0);
     im_->shrunk.clear();

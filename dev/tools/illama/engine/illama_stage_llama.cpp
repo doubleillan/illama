@@ -422,6 +422,14 @@ public:
             require(gb->open(err), "uniform-quant MoeGgufBlobs open failed: " + err);
             moe_blobs_ = std::move(gb);
             llama_model_set_moe_ext(model_, &Llama::moe_ext_dispatch, this);
+#ifdef GGML_USE_CUDA
+            // Register before context reservation. A stage pinned to one GPU owns
+            // its stream's expert buffers. Automatic multi-GPU splits may not.
+            if (gpu_ >= 0 && gpu_layers_ != 0 && slots_gib_ != 0.0) {
+                llama_model_set_moe_ext_cuda(model_, &Llama::moe_ext_dispatch_cuda,
+                                             &Llama::moe_ext_graph_ok, this);
+            }
+#endif
         }
 #endif
 
@@ -559,6 +567,10 @@ public:
                 mcfg.no_cache = true;
             }
             mcfg.pcie_frac = pcie_frac_ >= 0.0 ? pcie_frac_ : 0.25;
+            mcfg.hybrid_verify = mcfg.pcie_frac < 1.0;
+            // Preserve an explicit transfer budget. Otherwise use the grouped
+            // batch policy (one transfer per distinct miss, not per row).
+            if (pcie_frac_ >= 0.0) mcfg.tier_batch_pcie = pcie_frac_;
             mcfg.vram_lru = !mcfg.no_cache;
             mcfg.arena_skip_resident = true;
             mcfg.ranked_residency = !expert_rank_.empty();
@@ -1022,6 +1034,22 @@ private:
                                   dev_label, moe_tier_->config().cpu_only, "llama-stage");
     }
 
+    static bool moe_ext_graph_ok(int32_t il, int32_t n_tokens, void * ud) {
+        auto * self = static_cast<Llama *>(ud);
+        // The tier is seeded after all stages reserve their context buffers.
+        return self && self->moe_tier_ && self->moe_tier_->can_cuda_graph(il, n_tokens);
+    }
+
+    static bool moe_ext_dispatch_cuda(int32_t il, int32_t n_tokens, const float * x, const int32_t * ids,
+                                      const float * weights, float * out, void * stream, void * ud) {
+        auto * self = static_cast<Llama *>(ud);
+        if (!self || !self->moe_tier_ || n_tokens <= 0) return false;
+        // run_cuda_stream also handles large prompts and non-addressable experts
+        // outside capture. Report failures through the same stage abort path.
+        return self->moe_result(il, n_tokens,
+                self->moe_tier_->run_cuda_stream(il, n_tokens, x, ids, weights, out, stream));
+    }
+
     static bool moe_ext_dispatch(int32_t il, int32_t n_tokens, const float * x, const int32_t * ids,
                                  const float * weights, float * out, bool out_is_dev, void * ud) {
         auto * self = static_cast<Llama *>(ud);
@@ -1046,12 +1074,16 @@ private:
                 ok = self->moe_tier_->run_chunk(il, n_tokens, ids, weights, x, out);
             }
         }
+        return self->moe_result(il, n_tokens, ok);
+    }
+
+    bool moe_result(int32_t il, int32_t n_tokens, bool ok) {
         if (!ok) {
-            std::lock_guard<std::mutex> lock(self->moe_error_mutex_);
-            if (self->moe_failed_.load(std::memory_order_relaxed)) return true;
-            self->moe_error_ = "IllamaMoeTier failed at layer " + std::to_string(il) +
+            std::lock_guard<std::mutex> lock(moe_error_mutex_);
+            if (moe_failed_.load(std::memory_order_relaxed)) return true;
+            moe_error_ = "IllamaMoeTier failed at layer " + std::to_string(il) +
                 " (n_tokens=" + std::to_string(n_tokens) + ")";
-            self->moe_failed_.store(true, std::memory_order_release);
+            moe_failed_.store(true, std::memory_order_release);
         }
         return true;
     }
