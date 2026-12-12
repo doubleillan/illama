@@ -8527,7 +8527,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
 #endif
 }
 
-void IllamaMoeTier::rebalance_direct_decode() {
+void IllamaMoeTier::rebalance_direct_decode(const char* scope) {
 #if defined(ILLAMA_MOE_CUDA)
     MoeMoeImpl& im = *im_;
     if (!im.inited || !im.gpu || !im.cfg.vram_lru || im.cfg.cpu_only || im.cfg.no_cache || im.remote) return;
@@ -8555,7 +8555,10 @@ void IllamaMoeTier::rebalance_direct_decode() {
         return;
     }
     for (size_t i = 0; i < count; ++i) {
-        const uint32_t current = gp.direct_window_freq[i];
+        // Distributed verification can alternate graph replays with grouped
+        // host-routed batches. Include both paths in the same recent window.
+        const uint32_t host = i < im.recent_freq.size() ? im.recent_freq[i] : 0;
+        const uint32_t current = gp.direct_window_freq[i] + host;
         gp.direct_window_freq[i] = current - gp.direct_previous_freq[i]; // unsigned wrap is intentional
         gp.direct_previous_freq[i] = current;
     }
@@ -8643,7 +8646,9 @@ void IllamaMoeTier::rebalance_direct_decode() {
             break;
         }
     }
-    if (swaps > 0) std::fprintf(stderr, "illama_moe: direct decode rebalance: vram_swaps=%d\n", swaps);
+    if (swaps > 0) std::fprintf(stderr, "illama_moe: direct decode rebalance: vram_swaps=%d scope=%s\n", swaps, scope);
+#else
+    (void) scope;
 #endif
 }
 

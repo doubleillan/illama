@@ -730,6 +730,14 @@ public:
                 top.push_back((int32_t) (std::max_element(l, l + vocab_) - l));
             }
         }
+#ifdef ILLAMA_MOE_EXT
+        // The stage protocol has no prompt/decode flag. Only short decode
+        // and verification steps count toward the residency update cadence.
+        // Run after handoff/logit readback, while this stage is still serialized.
+        if (moe_tier_ && st.n <= illama::moe::IllamaMoeTier::kMaxMulti) {
+            moe_tier_->rebalance_direct_decode("distributed");
+        }
+#endif
         count_ += st.n; busy_tokens_ += st.n;
         history_.insert(history_.end(),st.tokens.begin(),st.tokens.end());
         busy_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

@@ -86,6 +86,17 @@ cmake --build build --target illama illama_stage -j 8
 
 소스 코드는 Git(`main` 브랜치)으로, 컴파일된 바이너리는 GitHub Releases(또는 LAN 공유 폴더)로 분리 관리합니다.
 
+### 메인 PC에서 배포
+
+1. 위의 Windows CUDA 빌드를 구성한 PC에서 **`PUSH-GIT.bat`** 을 실행합니다.
+2. 기존 추적 파일의 수정·삭제, 스테이징한 파일, 아직 푸시하지 않은 커밋을 확인합니다. 새 파일도 올리려면 `+`를 입력하고 목록에서 번호를 고릅니다. Enter를 누르면 새 파일은 제외됩니다.
+3. `y`를 입력한 뒤 커밋 메시지를 적거나 Enter로 자동 작성합니다. 두 엔진의 증분 빌드와 ZIP 생성이 성공하면 소스를 `origin/main`에 푸시하고 GitHub 최신 릴리스를 게시합니다.
+4. **배포 완료**가 표시되면 원격 PC에서 `UPDATE-GIT.bat`을 실행하고 작업기를 다시 시작합니다. 배포 도구는 실행 중인 엔진을 종료하지 않습니다.
+
+`PUSH-GIT.bat --dry-run`으로 배포 대상을 미리 볼 수 있습니다. `PUSH-GIT.bat --verify`는 GitHub 최신 ZIP을 임시 폴더에 받아 로컬 실행 파일 두 개와 대조합니다. GitHub 인증에는 Git 자격 증명 관리자 또는 `GH_TOKEN`을 사용합니다. 소스 푸시 후 릴리스 게시가 실패하면 원인을 해결하고 같은 파일을 다시 실행하세요.
+
+### 원격 PC에서 업데이트
+
 1. **원격 PC 최초 1회 연결** (기존 `models/`, `connection-data/`, `.venv-client/`, `runtime/` 보존):
    ```powershell
    git init

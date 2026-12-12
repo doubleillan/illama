@@ -1641,6 +1641,15 @@ class Controller:
                     gpu=number(r['gpu'],0,31) if r['memory']=='gpu' else None
                     resources=preset_resources.checked(r)
                     checked.append(resources | {'pc':r['pc'],'start':lo,'end':hi,'memory':r['memory'],'gpu':gpu}|({'model':own} if own and own!=model else {}))
+                # rows of different local models are one network split in pieces: the same layer count is required
+                own_models={r.get('model') or model for r in rows if isinstance(r,dict) and r['pc']=='local'}
+                if len(own_models)>1:
+                    counts={}
+                    for mid in own_models:
+                        e=self.catalog.get(mid);h=self.catalog.header(Path(e['path'])) if e else None
+                        if h and type(h.get('layers')) is int:counts[mid]=h['layers']
+                    if len(set(counts.values()))>1:
+                        raise Problem('구간 모델들의 레이어 수가 서로 다릅니다 (같은 모델의 조각만 섞을 수 있습니다): '+', '.join(f'{k}={v}' for k,v in counts.items()))
                 if not validate_only:
                     if recipe:self.saved['chimera_presets'][model]['rows']=checked
                     else:

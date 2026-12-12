@@ -26,7 +26,7 @@ from incremental_decode import TokenDecoder
 
 MODEL_ID = 'deepseek-v4.1-flash-1017-xq-v3'
 PROMPT_JSON_MODEL = 'qwen3.8-flash-next-iq3_s'
-API_PATHS = ('/health', '/v1/models', '/v1/chat/completions', '/v1/illama/load', '/v1/illama/unload', '/v1/illama/prepare-image', '/v1/illama/cache', '/v1/illama/count_tokens')
+API_PATHS = ('/health', '/v1/models', '/v1/chat/completions', '/v1/illama/load', '/v1/illama/unload', '/v1/illama/prepare-image', '/v1/illama/cache', '/v1/illama/count_tokens', '/v1/illama/live-control')
 TOOLS = Path(__file__).resolve().parents[2]   # tools/ : illama_tokenizer.py, v41/dsv41_encoding.py
 
 
@@ -952,12 +952,43 @@ def count_input_tokens(adapter,body):
         else:adapter.lock.release()
 
 
+def live_control(adapter, body):
+    import live_input
+    if not isinstance(body, dict) or not isinstance(body.get('model'), str):
+        raise ApiError('A model and live control are required.')
+    app = adapter.app
+    model, job, action = (body.get(k) for k in ('model', 'job', 'action'))
+    entry = app.catalog.get(model) if getattr(app, 'catalog', None) else None
+    if model != adapter.model and entry is None:
+        raise ApiError('Unknown local model.', 404, 'model_not_found')
+    deepseek = model == adapter.model or bool(entry and entry.get('engine') == 'moe' and entry.get('recipe_base'))
+    try:
+        if action == 'pause':
+            if type(body.get('paused')) is not bool:
+                raise ValueError('paused must be boolean')
+            live_input.submit(app, deepseek, job, None, paused=body['paused'])
+        elif action == 'rate':
+            live_input.submit(app, deepseek, job, None, limit=live_input.rate(body.get('limit')))
+        elif action in ('input', 'force'):
+            wire = body.get('text')
+            live_input.validate(job, wire)
+            force_id = body.get('force_id') if action == 'force' else None
+            if action == 'force' and not live_input.key(force_id):
+                raise ValueError('Invalid forced thought ID.')
+            live_input.submit(app, deepseek, job, wire, force_id)
+        else:
+            raise ValueError('Unknown live control.')
+    except (ValueError, OSError, RuntimeError) as error:
+        raise ApiError(str(error), 409, 'live_control_rejected') from None
+    return {'ok': True, 'action': action}
+
+
 def handle_post(adapter, handler):
     model, streaming = adapter.model, False
     try:
         check_loopback(handler)
         controls = {'/v1/illama/load': 'load', '/v1/illama/unload': 'unload', '/v1/illama/prepare-image':'prepare-image'}
-        if handler.path not in controls and handler.path not in ('/v1/chat/completions','/v1/illama/cache','/v1/illama/count_tokens','/v1/illama/preencode-images'): raise ApiError('Not found', 404)
+        if handler.path not in controls and handler.path not in ('/v1/chat/completions','/v1/illama/cache','/v1/illama/count_tokens','/v1/illama/preencode-images','/v1/illama/live-control'): raise ApiError('Not found', 404)
         size = int(handler.headers.get('Content-Length', '0'))
         max_body = 512 * 1024 * 1024 if handler.path == '/v1/illama/preencode-images' else (256 * 1024 * 1024 if handler.path == '/v1/chat/completions' else 16 * 1024 * 1024)
         if handler.headers.get('Transfer-Encoding') or not 0 < size <= max_body: raise ApiError('Invalid request size.', 413)
@@ -966,6 +997,7 @@ def handle_post(adapter, handler):
         if isinstance(body, dict) and isinstance(body.get('model'), str):
             body['model'] = resolve_model_id(adapter.app, body['model'])
         if handler.path=='/v1/illama/count_tokens':return reply(handler,200,count_input_tokens(adapter,body))
+        if handler.path=='/v1/illama/live-control':return reply(handler,200,live_control(adapter,body))
         if handler.path=='/v1/illama/cache':
             import ram_cache
             if not isinstance(body,dict):raise ApiError('A cache object is required.')
