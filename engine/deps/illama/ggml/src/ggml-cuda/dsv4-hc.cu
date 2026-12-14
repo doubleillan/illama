@@ -1,5 +1,7 @@
 #include "common.cuh"
 #include "dsv4-hc.cuh"
+#include "quantize.cuh"
+#include "unary.cuh"
 
 
 static constexpr int DSV4_HC = 4;
@@ -100,7 +102,20 @@ static __global__ void dsv4_hc_comb_f32(
     }
 }
 
-template <bool gated>
+// Same 32-lane reduction, scaling and packing as quantize_q8_1.
+static __device__ __forceinline__ void ggml_cuda_store_hc_q8_1(block_q8_1 * blocks, int i, float value) {
+    const float amax = warp_reduce_max<QK8_1>(fabsf(value));
+    const float sum = warp_reduce_sum<QK8_1>(value);
+    const float d = amax / 127.0f;
+    const int lane = i % QK8_1;
+    block_q8_1 & block = blocks[i / QK8_1];
+    block.qs[lane] = amax == 0.0f ? 0 : roundf(value / d);
+    if (lane == 0) {
+        block.ds = make_half2(d, sum);
+    }
+}
+
+template <bool gated, bool emit_q8_1 = false>
 static __global__ void dsv4_hc_pre_f32(
         const float * x,
         const float * weights,
@@ -116,7 +131,8 @@ static __global__ void dsv4_hc_pre_f32(
         int64_t sw2,
         int64_t sd0,
         int64_t sd1,
-        float   scale) {
+        float   scale,
+        block_q8_1 * row_q8) {
     ggml_cuda_pdl_lc();
     const int64_t ir = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t nr = n_embd * n_tokens;
@@ -142,7 +158,13 @@ static __global__ void dsv4_hc_pre_f32(
         sum += xv * wv;
     }
 
-    dst[i0*sd0 + it*sd1] = scale * sum;
+    const float value = scale * sum;
+    dst[i0*sd0 + it*sd1] = value;
+    if constexpr (emit_q8_1) {
+        // Same lane order and operations as quantize_q8_1. The caller
+        // guarantees one row, no padding, and whole 32-lane blocks.
+        ggml_cuda_store_hc_q8_1(row_q8, (int) ir, value);
+    }
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
@@ -245,7 +267,7 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+static void ggml_cuda_launch_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, block_q8_1 * q8) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
 
@@ -270,14 +292,123 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>;
+    auto kernel = q8 ? dsv4_hc_pre_f32<true, true> :
+        (gated ? dsv4_hc_pre_f32<true> : dsv4_hc_pre_f32<false>);
     ggml_cuda_kernel_launch(kernel, launch_params,
             (const float *) x->data, (const float *) weights->data, (float *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(float), nbx1 / sizeof(float), nbx2 / sizeof(float),
             nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float),
-            scale);
+            scale, q8);
+}
+
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    ggml_cuda_launch_dsv4_hc_pre(ctx, dst, nullptr);
+}
+
+bool ggml_cuda_op_dsv4_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8) {
+    const auto * x = dst->src[0];
+    if (!q8 || dst->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(dst, 1) != 1 ||
+        dst->ne[0] != 2048 || ggml_nrows(dst) != 1 || !ggml_is_contiguous(dst) ||
+        !x || x->ne[0] != 2048 || x->ne[1] != DSV4_HC || x->ne[2] != 1 || x->ne[3] != 1) {
+        return false;
+    }
+    static_assert(2048 % MATRIX_ROW_PADDING == 0 && 2048 % 256 == 0, "HC quant needs complete warps");
+    ggml_cuda_launch_dsv4_hc_pre(ctx, dst, (block_q8_1 *) q8);
+    return true;
+}
+
+static __global__ void dsv4_hc_silu_q8_1(const float * src, float * dst, block_q8_1 * q8) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int i = threadIdx.x;
+    const float value = ggml_cuda_op_silu_single(src[i]);
+    dst[i] = value;
+    ggml_cuda_store_hc_q8_1(q8, i, value);
+    if constexpr (MATRIX_ROW_PADDING > 256) {
+        // The 256 real values end on a block boundary. Legacy quantization
+        // pads the remainder through its zero-input branch.
+        ggml_cuda_store_hc_q8_1(q8, i + 256, 0.0f);
+    }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+static __global__ void ggml_cuda_compare_hc_q8_bytes(const char * a, const char * b,
+                                                       const char * qa, const char * qb,
+                                                       size_t n_f32, size_t n_q8) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if ((i < n_f32 && a[i] != b[i]) || (i < n_q8 && qa[i] != qb[i])) {
+        asm volatile("trap;");
+    }
+}
+#endif
+
+bool ggml_cuda_op_dsv4_hc_silu_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, void * q8, bool verify) {
+    const auto * x = dst->src[0];
+    if (!q8 || dst->op != GGML_OP_UNARY || ggml_get_unary_op(dst) != GGML_UNARY_OP_SILU ||
+        !x || x->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        dst->ne[0] != 256 || ggml_nrows(dst) != 1 ||
+        !ggml_are_same_shape(x, dst) || !ggml_is_contiguous(x) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+    static_assert(MATRIX_ROW_PADDING == 256 || MATRIX_ROW_PADDING == 512, "HC SiLU expects half or whole rows");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    ggml_cuda_pool_alloc<char> fp_ref;
+    ggml_cuda_pool_alloc<char> q8_ref;
+    constexpr int64_t width = 256;
+    constexpr int64_t padded = GGML_PAD(width, MATRIX_ROW_PADDING);
+    constexpr size_t q8_bytes = padded / QK8_1 * sizeof(block_q8_1);
+    if (verify) {
+        ggml_tensor ref = *dst;
+        ref.data = fp_ref.alloc(ctx.pool(), ggml_nbytes(dst));
+        q8_ref.alloc(ctx.pool(), q8_bytes);
+        // The allocator may reuse the source as the destination. Compute
+        // the reference before the fused producer overwrites an aliased row.
+        ggml_cuda_op_silu(ctx, &ref);
+        quantize_row_q8_1_cuda((const float *) ref.data, nullptr, q8_ref.get(), GGML_TYPE_Q8_0,
+            width, width, width, width, padded, 1, 1, 1, ctx.stream());
+    }
+#else
+    GGML_UNUSED(verify);
+#endif
+    const auto launch = ggml_cuda_kernel_launch_params(1, 256, 0, ctx.stream());
+    ggml_cuda_kernel_launch(dsv4_hc_silu_q8_1, launch, (const float *) x->data,
+                            (float *) dst->data, (block_q8_1 *) q8);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (verify) {
+        const auto compare = ggml_cuda_kernel_launch_params(4, 256, 0, ctx.stream());
+        ggml_cuda_kernel_launch(ggml_cuda_compare_hc_q8_bytes, compare,
+            (const char *) dst->data, fp_ref.get(), (const char *) q8, q8_ref.get(), ggml_nbytes(dst), q8_bytes);
+    }
+#endif
+    return true;
+}
+
+void ggml_cuda_verify_hc_pre_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const void * q8) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const int64_t width = dst->ne[0];
+    const int64_t padded = GGML_PAD(width, MATRIX_ROW_PADDING);
+    const size_t q8_bytes = padded / QK8_1 * sizeof(block_q8_1);
+    ggml_cuda_pool_alloc<char> fp_ref(ctx.pool(), ggml_nbytes(dst));
+    ggml_cuda_pool_alloc<char> q8_ref(ctx.pool(), q8_bytes);
+    ggml_tensor ref = *dst;
+    ref.data = fp_ref.get();
+    ggml_cuda_launch_dsv4_hc_pre(ctx, &ref, nullptr);
+    quantize_row_q8_1_cuda((const float *) ref.data, nullptr, q8_ref.get(), GGML_TYPE_Q8_0,
+                          width, width, width, width, padded, 1, 1, 1, ctx.stream());
+    const dim3 threads(256);
+    const dim3 grid((unsigned) ((ggml_nbytes(dst) + 255) / 256));
+    const ggml_cuda_kernel_launch_params launch = ggml_cuda_kernel_launch_params(grid, threads, 0, ctx.stream());
+    ggml_cuda_kernel_launch(ggml_cuda_compare_hc_q8_bytes, launch, (const char *) dst->data, fp_ref.get(),
+                            (const char *) q8, q8_ref.get(), ggml_nbytes(dst), q8_bytes);
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(dst);
+    GGML_UNUSED(q8);
+#endif
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,

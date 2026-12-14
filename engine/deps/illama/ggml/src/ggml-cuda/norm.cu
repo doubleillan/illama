@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "quantize.cuh"
 #include <cstdint>
 
 template <int block_size>
@@ -822,4 +823,111 @@ void ggml_cuda_op_l2_norm(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t s03 = nb03 / ts0;
 
     l2_norm_f32_cuda(src0_d, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream);
+}
+
+
+// A separate RMS is computed for each 2048-value HC stream, exactly as
+// rms_norm_f32<512,1,true,true>. Q8_1 packing uses the original lane order.
+template<bool warp_local>
+__launch_bounds__(512)
+static __global__ void rms_hc_mul_pack_q8_1(const float4 * x, const float4 * gamma, float4 * out, float eps, block_q8_1 * q8) {
+    ggml_cuda_pdl_lc();
+    __shared__ float sums[32];
+    __shared__ float4 values[warp_local ? 1 : 512];
+    const int i = threadIdx.x;
+    const int offset = 512*blockIdx.x+i;
+    ggml_cuda_pdl_sync();
+    const float4 a = x[offset];
+    float tmp = 0.0f;
+    tmp += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+    tmp = block_reduce<block_reduce_method::SUM,512>(tmp, sums);
+    const float scale = rsqrtf(tmp / 2048.0f + eps);
+    float4 r = make_float4(scale*a.x, scale*a.y, scale*a.z, scale*a.w);
+    const float4 g = gamma[offset];
+    r.x *= g.x; r.y *= g.y; r.z *= g.z; r.w *= g.w;
+    out[offset] = r;
+    if constexpr (warp_local) {
+        // The first three XOR steps of the existing 32-lane Q8 sum
+        // combine corresponding x/y/z/w values across eight lanes.
+        const float sx = warp_reduce_sum<8>(r.x);
+        const float sy = warp_reduce_sum<8>(r.y);
+        const float sz = warp_reduce_sum<8>(r.z);
+        const float sw = warp_reduce_sum<8>(r.w);
+        const float amax = warp_reduce_max<8>(fmaxf(fmaxf(fabsf(r.x),fabsf(r.y)),fmaxf(fabsf(r.z),fabsf(r.w))));
+        const float d = amax / 127.0f;
+        const int j = 4*(i % 8);
+        block_q8_1 & p = q8[64*blockIdx.x + i/8];
+        p.qs[j]   = amax == 0.0f ? 0 : roundf(r.x/d);
+        p.qs[j+1] = amax == 0.0f ? 0 : roundf(r.y/d);
+        p.qs[j+2] = amax == 0.0f ? 0 : roundf(r.z/d);
+        p.qs[j+3] = amax == 0.0f ? 0 : roundf(r.w/d);
+        if (!j) p.ds = make_half2(d,(sx+sz)+(sy+sw));
+        return;
+    }
+    values[i] = r;
+    __syncthreads();
+    const float * v = (const float *) values;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int k = i + 512*j;
+        const float a = v[k];
+        const float amax = warp_reduce_max<QK8_1>(fabsf(a));
+        const float sum = warp_reduce_sum<QK8_1>(a);
+        const float d = amax / 127.0f;
+        block_q8_1 & p = q8[64*blockIdx.x + k/QK8_1];
+        const int lane = k % QK8_1;
+        p.qs[lane] = amax == 0.0f ? 0 : roundf(a / d);
+        if (!lane) p.ds = make_half2(d, sum);
+    }
+}
+
+static __global__ void rms_hc_verify_exact(const uint32_t * x, const uint32_t * y, const uint32_t * q, const uint32_t * r) {
+    ggml_cuda_pdl_sync();
+    const int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (x[i] != y[i] || (i < 256*sizeof(block_q8_1)/4 && q[i] != r[i])) asm volatile("trap;");
+}
+
+bool ggml_cuda_hc_norm_q8_1(ggml_backend_cuda_context & ctx, ggml_tensor * norm,
+                          ggml_tensor * mul, char * q8, bool verify) {
+    const auto * x = norm->src[0];
+    const auto * g = mul->src[0] == norm ? mul->src[1] : mul->src[1] == norm ? mul->src[0] : nullptr;
+    const auto local = [&](const ggml_tensor * t) {
+        return t && t->data && t->buffer && t->type == GGML_TYPE_F32 && t->ne[0] == 2048 && t->ne[1] == 4 &&
+            t->ne[2] == 1 && t->ne[3] == 1 && ggml_is_contiguous(t) && ggml_cuda_is_aligned(t, 16) &&
+            ggml_backend_buffer_get_type(t->buffer) == ggml_backend_cuda_buffer_type(ctx.device);
+    };
+    if (!local(x) || !local(g) || !local(mul) || !q8) return false;
+    const auto separate = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const auto x = (uintptr_t)a->data, y = (uintptr_t)b->data;
+        return x+ggml_nbytes(a) <= y || y+ggml_nbytes(b) <= x;
+    };
+    if ((!separate(mul,x) && mul->data != x->data) || !separate(mul,g)) return false;
+    float eps;
+    memcpy(&eps, norm->op_params, sizeof(eps));
+    if (!(eps >= 0.0f)) return false;
+
+    auto stream = ctx.stream();
+    ggml_cuda_pool_alloc<float> ref;
+    ggml_cuda_pool_alloc<char> qref;
+    if (verify) {
+        ggml_tensor copy = *mul;
+        copy.data = ref.alloc(ctx.pool(), 8192);
+        ggml_cuda_op_rms_norm_fused(ctx, norm, &copy);
+        qref.alloc(ctx.pool(), 256*sizeof(block_q8_1));
+        quantize_row_q8_1_cuda(ref.get(), nullptr, qref.get(), GGML_TYPE_Q8_0, 8192,8192,8192,8192,8192,1,1,1,stream);
+    }
+    const auto launch = ggml_cuda_kernel_launch_params(dim3(4), dim3(512), 0, stream);
+    static const bool warp_local = [] {
+        const char * mode = std::getenv("ILLAMA_HC_NORM_Q8_1_FUSE");
+        return !mode || (mode && std::strcmp(mode, "2") == 0);
+    }();
+    const auto kernel = warp_local ? rms_hc_mul_pack_q8_1<true> : rms_hc_mul_pack_q8_1<false>;
+    ggml_cuda_kernel_launch(kernel, launch, (const float4 *) x->data, (const float4 *) g->data,
+        (float4 *) mul->data, eps, (block_q8_1 *) q8);
+    if (verify) {
+        const auto check = ggml_cuda_kernel_launch_params(dim3(32),dim3(256),0,stream);
+        ggml_cuda_kernel_launch(rms_hc_verify_exact, check, (const uint32_t *)mul->data, (const uint32_t *)ref.get(),
+            (const uint32_t *)q8, (const uint32_t *)qref.get());
+    }
+    return true;
 }

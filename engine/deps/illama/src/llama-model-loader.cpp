@@ -1494,6 +1494,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return layer == LLM_TENSOR_LAYER_INPUT ||
                (layer == LLM_TENSOR_LAYER_REPEATING && tn.bid != -1 && tn.str().rfind("blk.", 0) != 0);
     };
+    const bool qwen4_ple_table = arch_name == "qwen4exp" && tn.tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD;
     // illama stage: a tensor of a layer this process does not hold goes, shape only, to ctx_stage_skip
     auto stage_skip = [&]() -> ggml_context * {
         if (!hparams.stage_split()) {
@@ -1507,7 +1508,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         bool owned = layer == LLM_TENSOR_LAYER_INPUT  ? hparams.stage_first() || hparams.stage_inputs :
                            layer == LLM_TENSOR_LAYER_OUTPUT ? hparams.stage_last()  :
                            hparams.stage_owns(tn.bid) || (hparams.stage_inputs && stage_input());
-        if (arch_name == "qwen4exp" && tn_tensor == LLM_TENSOR_PER_LAYER_TOKEN_EMBD) {
+        if (qwen4_ple_table) {
             // NextN consumes the target's token table, but not its PLE table.
             // A stage needs the latter only if it actually executes a PLE layer.
             owned = false;
@@ -1589,12 +1590,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
     LLAMA_LOG_DEBUG("%s: loading tensor %s\n", __func__, tn.str().c_str());
 
-    // Compact converted stage files declare their interval but do not repeat
-    // every omitted tensor's directory entry. Synthesize shape-only weights
-    // ONLY outside that declared interval AND outside this process's graph.
-    // Missing weights of a layer we execute must still fail below.
-    if (!get_weight(tn.str().c_str()) && stage_file_lo >= 0 &&
-            (tn.bid < 0 || tn.bid < stage_file_lo || tn.bid >= stage_file_hi)) {
+    // Compact stage files may omit weights outside their interval. Qwen4 can
+    // also store its shared PLE table in a separate GGUF. A stage that does
+    // not execute PLE can build and trim its graph with a shape-only tensor.
+    const bool outside_stage_file = stage_file_lo >= 0 &&
+            (tn.bid < 0 || tn.bid < stage_file_lo || tn.bid >= stage_file_hi);
+    if ((outside_stage_file || qwen4_ple_table) && !get_weight(tn.str().c_str())) {
         // Optional fused tensors must stay absent. Inventing a fused QKV or
         // gate/up tensor would suppress the real separate tensor definitions.
         if (flags & TENSOR_NOT_REQUIRED) return nullptr;

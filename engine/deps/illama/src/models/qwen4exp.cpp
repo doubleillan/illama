@@ -383,6 +383,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
                 ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+        // Op parameters 0/1 are scale/gated. Param 2 permits CUDA activation
+        // reuse only on the ordinary decode graph, never when exporting
+        // verification states for an MTP or DFlash draft.
+        mixed->op_params[2] = nt == 1 && mctx &&
+            !cparams.embeddings_nextn &&
+            std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(),
+                         [](bool extract) { return extract; });
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
@@ -1135,6 +1142,28 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, model.layers[il].wv_s);
     cb(Vcur, "Vcur", il);
+
+    // Keep the three pure projections adjacent for the CUDA-only group.
+    // Expand before allocation, so the backend never moves a write across
+    // a tensor's memory lifetime. Other paths retain the original order.
+    static const bool group_qkv = [] {
+        const char * v = std::getenv("ILLAMA_QWEN4_QKV_GROUP");
+        return !v || std::strcmp(v, "1") == 0 || std::strcmp(v, "kv") == 0;
+    }();
+    if (group_qkv && n_tokens == 1 && cparams.n_seq_max == 1 &&
+        cur->op == GGML_OP_DSV4_HC_PRE && cur->op_params[2] == 1 &&
+        Qcur_full->op == GGML_OP_MUL_MAT && Kcur->op == GGML_OP_MUL_MAT && Vcur->op == GGML_OP_MUL_MAT &&
+        Qcur_full->src[1] == cur && Kcur->src[1] == cur && Vcur->src[1] == cur &&
+        Qcur_full->ne[0] == 8192 && Kcur->ne[0] == 512 && Vcur->ne[0] == 512 &&
+        Qcur_full->src[0]->type == GGML_TYPE_Q8_0 && Kcur->src[0]->type == GGML_TYPE_Q8_0 &&
+        Vcur->src[0]->type == GGML_TYPE_Q8_0) {
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        if (dev && std::strncmp(ggml_backend_dev_name(dev), "CUDA", 4) == 0) {
+            ggml_build_forward_expand(gf, Qcur_full);
+            ggml_build_forward_expand(gf, Kcur);
+            ggml_build_forward_expand(gf, Vcur);
+        }
+    }
 
     Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
     Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);

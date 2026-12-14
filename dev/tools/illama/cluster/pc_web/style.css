@@ -157,8 +157,9 @@ dialog{color:var(--text);background:var(--panel);border:1px solid var(--line2);b
 .stratum-line>.stratum{border:1px solid var(--line2);border-radius:10px;border-left:7px solid #8fdcb6;background:var(--field);padding:10px 14px;margin:0;display:flex;flex-direction:column;gap:8px;transition:border-color .15s,box-shadow .15s}
 .stratum-line>.stratum:hover{border-color:#4b596e}
 .stratum.pc-band-1{border-left-color:#86baf4}.stratum.pc-band-2{border-left-color:#d6a8ed}.stratum.pc-band-3{border-left-color:#f2c97d}.stratum.pc-band-4{border-left-color:#f39e9e}.stratum.pc-band-5{border-left-color:#83d9e0}
-.stratum .head{gap:8px;align-items:center;justify-content:flex-start;margin:0;flex:0 0 auto;flex-wrap:nowrap}
+.stratum .head{gap:8px;align-items:center;justify-content:flex-start;margin:0;flex:0 0 auto;flex-wrap:wrap}
 .step-badge{display:inline-flex;align-items:center;justify-content:center;padding:2px 8px;border-radius:6px;background:#232b37;border:1px solid var(--line2);color:var(--accent);font-size:11.5px;font-weight:700;font-variant-numeric:tabular-nums}
+.layout-layer-count{color:var(--text);font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .stratum-handle{cursor:grab;user-select:none;color:var(--muted);font-size:18px;line-height:1;padding:2px 4px;border-radius:4px}
 .stratum-handle:hover{color:var(--text);background:#232b37}
 .stratum .grid{display:grid;grid-template-columns:1.15fr 1.9fr .7fr .7fr .7fr .55fr;gap:10px;margin:0;align-items:end}

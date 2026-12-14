@@ -2846,10 +2846,12 @@ function renderLayerLayout(rows){
   const handle=el('span','stratum-handle','⠿');handle.title='끌어서 순서 바꾸기';handle.setAttribute('aria-hidden','true');
   handle.onmousedown=()=>{box.draggable=true;};box.onmouseup=()=>{box.draggable=false;};
   const stepBadge=el('span','step-badge',`#${index+1}`);
+  const layerCount=el('span','layout-layer-count','레이어 수 확인 중…');
+  layerCount.id=`layout-layer-count-${index}`;
   // the check box sits outside the layer, on its left
   const pick=el('input');pick.type='checkbox';pick.className='layout-check';pick.dataset.index=index;pick.setAttribute('aria-label',`${index+1}번째 층 선택`);
   const line=el('div','stratum-line');line.append(pick,box);
-  head.append(handle,stepBadge);box.append(head);
+  head.append(handle,stepBadge,layerCount);box.append(head);
   box.ondragstart=e=>{dragging=index;box.classList.add('dragging');e.dataTransfer.effectAllowed='move';e.dataTransfer.setData('text/plain',String(index));};
   box.ondragend=()=>{box.draggable=false;box.classList.remove('dragging');for(const b of stack.querySelectorAll('.stratum'))b.classList.remove('drop-above','drop-below');dragging=null;};
   box.ondragover=e=>{if(dragging===null)return;e.preventDefault();const rect=box.getBoundingClientRect(),below=e.clientY>rect.top+rect.height/2;box.classList.toggle('drop-below',below);box.classList.toggle('drop-above',!below);};
@@ -2859,10 +2861,10 @@ function renderLayerLayout(rows){
   function field(label,input){input.setAttribute('aria-label',label);const wrap=el('label','stratum-field');wrap.append(el('span','field-caption',label),input);grid.append(wrap);}
   const pc=el('select');pc.className='layout-pc';for(const p of layerLayout.pcs){const o=el('option','',p.name);o.value=p.id;pc.append(o);}pc.value=r.pc;field('적재할 PC',pc);
   const own=el('select');own.className='layout-model';const def=el('option','','모델 선택');def.value='';own.append(def);if(r.model||layoutBaseId()){r={...r,model:r.model||layoutBaseId()};const o=el('option','',r.model+' (목록 확인 중)');o.value=r.model;own.append(o);own.value=r.model;}field('원본 모델',own);
-  for(const [key,label,value] of [['start','시작 레이어',r.start],['end','끝 레이어 (포함)',r.end-1]]){const input=el('input');input.type='number';input.className='layout-'+key;input.min=0;input.max=4095;input.step=1;input.value=value;field(label,input);}
+  for(const [key,label,value] of [['start','시작 레이어',r.start],['end','끝 레이어 (포함)',r.end-1]]){const input=el('input');input.type='number';input.className='layout-'+key;input.min=0;input.max=4095;input.step=1;input.value=value;input.setAttribute('aria-describedby',layerCount.id);field(label,input);}
   const memory=el('select');memory.className='layout-memory';for(const [value,label] of [['gpu','GPU'],['ram','RAM']]){const o=el('option','',label);o.value=value;memory.append(o);}memory.value=r.memory;field('적재 메모리',memory);
   const gpu=el('input');gpu.type='number';gpu.className='layout-gpu';gpu.min=0;gpu.max=31;gpu.value=r.gpu??0;gpu.disabled=r.memory!=='gpu';field('GPU 번호',gpu);
-  // the model's facts are listed once below the stack (not in every layer); the layer shows them on hover
+  // Detailed model facts stay on hover. The card header shows the model's layer count.
   const info=el('p','hint row-model-info');infos[index]={info,own,box,model:null,describe};box.append(grid);stack.append(line);
   const resDrawer=el('div','row-resources-drawer');
   const resources=el('div','row-resources');
@@ -2890,9 +2892,42 @@ function renderLayerLayout(rows){
   engram.onfocus=()=>{if(engrRequired)fillEngrams();};
   showEngrams();if(index===0||r.engram?.length)fillEngrams();
   for(const input of [structure,experts,engram])input.addEventListener('change',()=>{describe();layoutSummary();dirty();});
-  let models=[],ticket=0;
-  function describe(){const m=(infos[index].model=models.find(x=>x.id===(own.value||layoutBaseId()))),base=infos.find(x=>x?.model)?.model,mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);infos[index].model=m;structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';experts.disabled=(structure.value==='auto'?m?.structure:structure.value)==='dense';info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${m.layers==null?'레이어 수 미확인':`레이어 ${m.layers}개 (0–${m.layers-1})`}${m.file_layers?` · 이 파일: ${m.file_layers[0]}–${m.file_layers[1]-1}층`:''}${m.mtp_layers?` + MTP ${m.mtp_layers}개(마지막 구간에 자동 포함)`:''} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();}
-  async function fillModels(){const current=++ticket,keep=own.value;own.disabled=true;try{const result=await pcModels(pc.value);if(revision!==rowRevision||current!==ticket)return;models=result.models.filter(chatModel).filter(x=>!x.recipe_base);own.replaceChildren(def);for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}own.value=keep;for(const x of infos)x?.describe();layoutSummary();}catch(e){if(revision===rowRevision&&current===ticket){info.textContent='모델 목록 확인 실패: '+e.message;info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();}}finally{if(revision===rowRevision&&current===ticket)own.disabled=false;}}
+  let models=null;
+  function describe(){
+   const m=models?.find(x=>x.id===own.value);
+   infos[index].model=m;
+   const base=infos.find(x=>x?.model)?.model;
+   const mismatch=m&&base&&['arch','embedding_length','layers'].some(k=>m[k]!=null&&base[k]!=null&&m[k]!==base[k]);
+   const count=Number.isInteger(m?.layers)&&m.layers>0?`총 ${m.layers}개 레이어 (0–${m.layers-1})`:'레이어 수 미확인';
+   const fileRange=m?.file_layers?` · 이 파일의 레이어 ${m.file_layers[0]}–${m.file_layers[1]-1}`:'';
+   const mtp=m?.mtp_layers>0?` · MTP ${m.mtp_layers}개 별도`:'';
+   if(models)layerCount.textContent=own.value?count+fileRange+mtp:'원본 모델을 선택하면 레이어 수가 표시됩니다.';
+   structure.options[0].textContent='자동 ('+(m?.structure==='moe'?'MoE':m?.structure==='dense'?'Dense':'미확인')+')';
+   experts.disabled=(structure.value==='auto'?m?.structure:structure.value)==='dense';
+   info.textContent=m?`${m.arch} · 구조 ${m.structure||'미확인'}${m.expert_count?' · 전문가 '+m.expert_count+'개/레이어':''} · ${count}${fileRange}${mtp} · 폭 ${m.embedding_length??'미확인'}${mismatch?' · 구조가 다른 모델입니다. 저장은 허용하며 실행 시 텐서 호환 오류가 날 수 있습니다.':''}`:'이 구간의 원본 모델을 선택하십시오. 모델이 없으면 실행 시 오류가 납니다.';
+   info.classList.toggle('model-warning',!!mismatch);box.classList.toggle('stratum-warning',!!mismatch);own.title=info.textContent;showFacts();
+  }
+  async function fillModels(){
+   const keep=own.value;
+   own.disabled=true;
+   try{
+    const result=await pcModels(pc.value);
+    if(revision!==rowRevision)return;
+    models=result.models.filter(chatModel).filter(x=>!x.recipe_base);
+    own.replaceChildren(def);
+    for(const m of models){const o=el('option','',`${modelLabel(m,models)} · ${m.arch}`);o.value=m.id;own.append(o);}
+    if(keep&&!models.some(m=>m.id===keep)){const o=el('option','',keep+' (해당 PC에서 미확인)');o.value=keep;own.append(o);}
+    own.value=keep;
+    for(const x of infos)x?.describe();
+    layoutSummary();
+   }catch(e){
+    if(revision===rowRevision){
+     layerCount.textContent='레이어 수를 불러오지 못했습니다.';
+     info.textContent='모델 목록 확인 실패 · '+e.message;
+     info.classList.add('model-warning');box.classList.add('stratum-warning');showFacts();
+    }
+   }finally{if(revision===rowRevision)own.disabled=false;}
+  }
   pc.onchange=()=>{const all=layoutValues();delete all[index].draft_model;delete all[index].projector;delete all[index].engram;delete all[index].expert_rank;all[index].model='';editSequence(all);};own.onchange=()=>{for(const x of infos)x?.describe();layoutSummary();dirty();};memory.onchange=()=>{gpu.disabled=memory.value!=='gpu';layoutSummary();dirty();};
   for(const input of grid.querySelectorAll('input'))input.addEventListener('input',()=>{layoutSummary();dirty();});fillModels();
  });

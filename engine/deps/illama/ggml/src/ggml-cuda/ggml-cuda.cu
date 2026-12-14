@@ -1,4 +1,13 @@
 #include "ggml-cuda.h"
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -43,6 +52,7 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/quantize.cuh"
+#include "ggml-cuda/hc-q8-1-cache.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
@@ -91,6 +101,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
+#include <unordered_set>
 #include <vector>
 
 static_assert(sizeof(half) == sizeof(ggml_fp16_t), "wrong fp16 size");
@@ -3071,6 +3083,74 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
     return use_cuda_graph;
 }
 
+static bool ggml_cuda_graph_check_indexed(ggml_cgraph * cgraph, int device) {
+    static const bool enabled = [] {
+        const char * v = getenv("ILLAMA_CUDA_COMPAT_INDEX");
+        return !v || (v[0] == '1' && !v[1]);
+    }();
+    static const bool verify = ggml_cuda_env_flag("ILLAMA_CUDA_COMPAT_INDEX_VERIFY");
+    if (!enabled || ggml_cuda_info().devices[device].cc != GGML_CUDA_CC_BLACKWELL || !cgraph->uid || cgraph->n_nodes < 1024) {
+        return ggml_cuda_graph_check_compability(cgraph);
+    }
+
+    static const int64_t max_tokens = getenv("GGML_CUDA_GRAPH_MAX_TOKENS") ?
+        atoll(getenv("GGML_CUDA_GRAPH_MAX_TOKENS")) : 0;
+    struct compat_index {
+        uint64_t compat_uid = 0;
+        int compat_size = 0;
+        std::vector<int> compat_nodes;
+        bool qwen_ordinary = false;
+    };
+    static thread_local compat_index graph;
+    if (graph.compat_uid != cgraph->uid || graph.compat_size != cgraph->n_nodes) {
+        graph.compat_uid = cgraph->uid;
+        graph.compat_size = cgraph->n_nodes;
+        graph.compat_nodes.clear();
+        int hc_producers = 0;
+        bool has_output = false;
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const auto * node = cgraph->nodes[i];
+            const auto op = node->op;
+            if (op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(node, 2) == 1 &&
+                node->ne[0] == 2048 && ggml_nrows(node) == 1 && strncmp(node->name, "hc_mixed-", 9) == 0) ++hc_producers;
+            if (op == GGML_OP_MUL_MAT && strcmp(node->name, "result_output") == 0) has_output = true;
+            if (op == GGML_OP_CUSTOM || op == GGML_OP_MUL_MAT_ID || (max_tokens > 0 && op == GGML_OP_MUL_MAT)) {
+                graph.compat_nodes.push_back(i);
+            }
+        }
+        graph.qwen_ordinary = hc_producers == 80 && has_output;
+        if (verify && graph.qwen_ordinary) {
+            fprintf(stderr, "illama compatibility index: verified Qwen4 topology uid=%llu nodes=%d indexed=%zu\n",
+                (unsigned long long) cgraph->uid, cgraph->n_nodes, graph.compat_nodes.size());
+        }
+    }
+    if (!graph.qwen_ordinary) return ggml_cuda_graph_check_compability(cgraph);
+    bool ok = true;
+    for (const int i : graph.compat_nodes) {
+        auto * node = cgraph->nodes[i];
+        if (ggml_cuda_is_view_or_noop(node)) continue;
+        if (max_tokens > 0 && node->src[1] &&
+            (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
+            node->src[1]->ne[1] * (node->op == GGML_OP_MUL_MAT_ID ? node->src[1]->ne[2] : 1) > max_tokens) {
+            ok = false;
+            break;
+        }
+        if (node->op == GGML_OP_MUL_MAT_ID) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (ggml_cuda_mul_mat_id_needs_sync(node, cc)) {
+                ok = false;
+                break;
+            }
+        }
+        if (node->op == GGML_OP_CUSTOM && !ggml_cuda_custom_op_graph_ok_any(node)) {
+            ok = false;
+            break;
+        }
+    }
+    if (verify) GGML_ASSERT(ggml_cuda_graph_check_compability(cgraph) == ok);
+    return ok;
+}
+
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
     uintptr_t k = (uintptr_t) cgraph->nodes[0];
     if (cgraph->n_nodes > 0) {
@@ -4145,6 +4225,39 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 }
 
 // try and fuse nodes and return the number of nodes to skip
+// Optional host-side profiling annotation. This does not add a CUDA graph
+// node or event; the injected profiler associates the existing tail kernel
+// with its logical tensor name while capture is taking place.
+void ggml_cuda_qkv_trace_mark(ggml_backend_cuda_context & ctx, const char * name) {
+#if defined(_WIN32) && defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 13000
+    using note_t = void (*)(void *, const char *);
+    static const note_t note = []() -> note_t {
+        if (!ggml_cuda_env_flag("ILLAMA_QWEN4_QKV_TRACE")) return nullptr;
+        const char * path = getenv("CUDA_INJECTION64_PATH");
+        if (!path) return nullptr;
+        const char * base = path;
+        for (const char * p = path; *p; ++p) {
+            if (*p == '\\' || *p == '/') base = p+1;
+        }
+        const auto mod = GetModuleHandleA(base);
+        return mod ? reinterpret_cast<note_t>(GetProcAddress(mod, "illama_note_graph_kernel")) : nullptr;
+    }();
+    if (!note) return;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    const cudaGraphNode_t * deps = nullptr;
+    size_t n = 0;
+    if (cudaStreamGetCaptureInfo(ctx.stream(), &status, nullptr, nullptr, &deps, nullptr, &n) != cudaSuccess ||
+        status != cudaStreamCaptureStatusActive || n != 1) return;
+    cudaGraphNodeType ty{};
+    if (cudaGraphNodeGetType(deps[0], &ty) == cudaSuccess && ty == cudaGraphNodeTypeKernel) {
+        note(deps[0], name);
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(name);
+#endif
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -4154,6 +4267,45 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     ggml_tensor * node = cgraph->nodes[i];
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const int qwen4_qkv_group = [] {
+        const char * v = std::getenv("ILLAMA_QWEN4_QKV_GROUP");
+        if (!v || std::strcmp(v, "kv") == 0) return 2;
+        return std::strcmp(v, "1") == 0 ? 1 : 0;
+    }();
+    static const bool qwen4_qkv_verify = ggml_cuda_env_flag("ILLAMA_QWEN4_QKV_VERIFY");
+    if (qwen4_qkv_group && ggml_cuda_hc_q8_1_active && i + 2 < cgraph->n_nodes &&
+        node->op == GGML_OP_MUL_MAT && std::strncmp(node->name, "Qcur_full-", 10) == 0) {
+        ggml_tensor * k = cgraph->nodes[i+1];
+        ggml_tensor * v = cgraph->nodes[i+2];
+        if (std::strncmp(k->name, "Kcur-", 5) == 0 && std::strncmp(v->name, "Vcur-", 5) == 0 &&
+            std::strcmp(node->name+10, k->name+5) == 0 && std::strcmp(k->name+5, v->name+5) == 0) {
+            auto & events = cuda_ctx->stream_context().concurrent_events;
+            bool same_stream = true;
+            for (const auto & [fork, e] : events) {
+                if (fork == node || fork == k || fork == v ||
+                    e.join_node == node || e.join_node == k || e.join_node == v) {
+                    same_stream = false;
+                    break;
+                }
+                const auto & mapping = e.stream_mapping;
+                auto sid = [&mapping](const ggml_tensor * t) {
+                    const auto it = mapping.find(t);
+                    return it == mapping.end() ? 0 : it->second;
+                };
+                if (sid(node) != sid(k) || sid(node) != sid(v)) {
+                    same_stream = false;
+                    break;
+                }
+            }
+            const ggml_tensor * x = node->src[1];
+            if (same_stream && x &&
+                ggml_cuda_qwen4_qkv_q8_0(*cuda_ctx, node, k, v,
+                    ggml_cuda_hc_q8_1_lookup(x, x->data, cuda_ctx->device, x->ne[0]), qwen4_qkv_group == 2, qwen4_qkv_verify)) {
+                return 2;
+            }
+        }
+    }
+
     static const bool illama_nvfp4_add = [] {
         const char * value = std::getenv("ILLAMA_NVFP4_FUSION"); return value && std::strcmp(value, "1") == 0;
     }();
@@ -4942,7 +5094,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
-        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        auto * mul = cgraph->nodes[i + 1];
+        if (auto * plan = ggml_cuda_hc_q8_1_active) {
+            const auto it = plan->norm_rows.find(mul);
+            static const bool verify = ggml_cuda_env_flag("ILLAMA_HC_NORM_Q8_1_VERIFY");
+            if (it != plan->norm_rows.end() && mul->data == it->second.first->data &&
+                ggml_cuda_hc_norm_q8_1(*cuda_ctx, node, mul, it->second.second,
+                    verify)) {
+                plan->rows.emplace(it->second.first, it->second.second);
+                return 1;
+            }
+        }
+        ggml_cuda_op_rms_norm_fused(*cuda_ctx, node, mul);
         return 1;
     }
 
@@ -4991,6 +5154,120 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     return 0;
+}
+
+thread_local ggml_cuda_hc_q8_1_plan * ggml_cuda_hc_q8_1_active = nullptr;
+
+static bool ggml_cuda_hc_q8_1_source(const ggml_tensor * t) {
+    // Qwen4 marks the ordinary decode producer; speculative state exports
+    // and all other HC callers deliberately retain their old quantization.
+    return t && t->op == GGML_OP_DSV4_HC_PRE && ggml_get_op_params_i32(t, 2) == 1 &&
+           t->type == GGML_TYPE_F32 &&
+           (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && !t->view_src &&
+           t->ne[0] == 2048 && ggml_nrows(t) == 1 && ggml_is_contiguous(t) &&
+           strncmp(t->name, "hc_mixed-", 9) == 0;
+}
+
+static void ggml_cuda_hc_q8_1_prepare(ggml_backend_cuda_context & ctx, const ggml_cgraph & graph,
+                                    ggml_cuda_hc_q8_1_plan & plan, ggml_cuda_pool_alloc<char> & storage) {
+#if defined(GGML_USE_VMM) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    static const bool enabled = [] {
+        const char * value = getenv("ILLAMA_HC_Q8_1_REUSE");
+        return !value || ggml_cuda_env_flag("ILLAMA_HC_Q8_1_REUSE");
+    }();
+    if (!enabled || ctx.curr_stream_no != 0 || graph.n_nodes < 1000 ||
+        !ggml_cuda_info().devices[ctx.device].vmm ||
+        ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_BLACKWELL) {
+        return;
+    }
+
+    // Restrict to the full Qwen4 HC decode graph rather than a partial GPU
+    // split or a stage. Other model shapes and all multi-row paths fall back.
+    struct uses { int dense = 0; bool moelite = false; };
+    std::unordered_map<const ggml_tensor *, uses> readers;
+    std::unordered_set<const ggml_tensor *> silu;
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> norm_outputs;
+    static const bool fuse_norm = [] {
+        const char * mode = std::getenv("ILLAMA_HC_NORM_Q8_1_FUSE");
+        return !mode || strcmp(mode, "2") == 0;
+    }();
+    static const bool fuse_silu = [] {
+        const char * value = getenv("ILLAMA_HC_SILU_Q8_1_FUSE");
+        return !value || ggml_cuda_env_flag("ILLAMA_HC_SILU_Q8_1_FUSE");
+    }();
+    int producers = 0;
+    int routed = 0;
+    bool output = false;
+    for (int i = 0; i < graph.n_nodes; ++i) {
+        const auto * n = graph.nodes[i];
+        if ((n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+        if (ggml_cuda_hc_q8_1_source(n)) {
+            ++producers;
+            readers.emplace(n, uses{});
+        } else if (n->op == GGML_OP_MUL_MAT && n->src[0]->type == GGML_TYPE_Q8_0) {
+            output |= strcmp(n->name, "result_output") == 0;
+            const auto it = readers.find(n->src[1]);
+            // Shared gate+up is already one MMVQ; don't count both.
+            if (it != readers.end() && strncmp(n->name, "ffn_up-", 7) != 0) ++it->second.dense;
+            const ggml_tensor * x = n->src[1];
+            const std::string_view weight(n->src[0]->name);
+            const auto suffix = [weight](std::string_view part) {
+                return weight.size() >= part.size() && weight.substr(weight.size() - part.size()) == part;
+            };
+            if (fuse_norm && x && x->op == GGML_OP_RESHAPE && x->ne[0] == 8192 &&
+                ggml_nrows(x) == 1 && ggml_is_contiguous(x) && (strncmp(x->name, "hc_norm-", 8) == 0 || strcmp(x->name, "hc_norm") == 0) &&
+                x->src[0] && x->src[0]->op == GGML_OP_MUL && (x->src[0]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                n->src[0]->ne[0] == 8192) {
+                norm_outputs.emplace(x->src[0], x);
+            }
+            if (fuse_silu && x && x->op == GGML_OP_UNARY && ggml_get_unary_op(x) == GGML_UNARY_OP_SILU &&
+                (x->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 && x->ne[0] == 256 && ggml_nrows(x) == 1 &&
+                n->src[0]->ne[0] == 256 && !x->view_src && ggml_is_contiguous(x) &&
+                (suffix(".hc_attn_up.weight") || suffix(".hc_ffn_up.weight") ||
+                 weight == "output_hc_up.weight")) {
+                silu.insert(x);
+            }
+        } else if (n->op == GGML_OP_CUSTOM && strncmp(n->name, "ffn_moe_out-", 12) == 0) {
+            const auto it = readers.find(n->src[0]);
+            if (it != readers.end()) {
+                it->second.moelite = true;
+                ++routed;
+            }
+        }
+    }
+    if (!output || producers != 80 || routed != 40) return;
+    constexpr size_t row_bytes = GGML_PAD(2048, MATRIX_ROW_PADDING) / QK8_1 * sizeof(block_q8_1);
+    size_t count = 0;
+    for (const auto & [src, u] : readers) {
+        if (u.dense > 1 || (u.dense > 0 && u.moelite)) ++count;
+    }
+    if (!count) return;
+    // The VMM pool retains address mappings for replay. Graphs on this
+    // context enqueue in main-stream order and join their helper streams.
+    constexpr size_t silu_bytes = GGML_PAD(256, MATRIX_ROW_PADDING) / QK8_1 * sizeof(block_q8_1);
+    constexpr size_t norm_bytes = 8192 / QK8_1 * sizeof(block_q8_1);
+    char * base = storage.alloc(ctx.pool(), count * row_bytes + silu.size() * silu_bytes +
+        norm_outputs.size() * norm_bytes);
+    for (const auto & [src, u] : readers) {
+        if (u.dense > 1 || (u.dense > 0 && u.moelite)) {
+            plan.rows.emplace(src, base);
+            base += row_bytes;
+        }
+    }
+    for (const auto * x : silu) {
+        plan.silu_rows.emplace(x, base);
+        base += silu_bytes;
+    }
+    for (const auto & [mul, x] : norm_outputs) {
+        plan.norm_rows.emplace(mul, std::make_pair(x,base));
+        base += norm_bytes;
+    }
+#else
+    GGML_UNUSED(ctx);
+    GGML_UNUSED(graph);
+    GGML_UNUSED(plan);
+    GGML_UNUSED(storage);
+#endif
 }
 
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
@@ -5204,7 +5481,53 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     cudaEventRecord(prof_ev0, cuda_ctx->stream());
                 }
 
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                auto * q8plan = ggml_cuda_hc_q8_1_active;
+                if (q8plan && node->op == GGML_OP_CUSTOM) {
+                    q8plan->custom_input = node->src[0];
+                }
+                char * q8_row = nullptr;
+                if (q8plan && node->op == GGML_OP_DSV4_HC_PRE) {
+                    if (const auto it = q8plan->rows.find(node); it != q8plan->rows.end()) {
+                        q8_row = it->second;
+                    }
+                }
+                char * silu_q8_row = nullptr;
+                if (q8plan && node->op == GGML_OP_UNARY) {
+                    const auto it = q8plan->silu_rows.find(node);
+                    if (it != q8plan->silu_rows.end()) silu_q8_row = it->second;
+                }
+                static const bool fuse_hc_q8 = [] {
+                    const char * value = getenv("ILLAMA_HC_Q8_1_FUSE");
+                    return !value || ggml_cuda_env_flag("ILLAMA_HC_Q8_1_FUSE");
+                }();
+                static const bool verify_hc_q8 = ggml_cuda_env_flag("ILLAMA_HC_Q8_1_FUSE_VERIFY");
+                const bool fused_hc_q8 = q8_row && fuse_hc_q8 &&
+                    ggml_cuda_op_dsv4_hc_pre_q8_1(*cuda_ctx, node, q8_row);
+                const bool fused_silu_q8 = silu_q8_row &&
+                    ggml_cuda_op_dsv4_hc_silu_q8_1(*cuda_ctx, node, silu_q8_row, verify_hc_q8);
+                const bool ok = fused_hc_q8 || fused_silu_q8 || ggml_cuda_compute_forward(*cuda_ctx, node);
+                if (q8plan) {
+                    q8plan->custom_input = nullptr;
+                    if (ok && q8_row && !fused_hc_q8) {
+                        // Enqueue on the producer stream before dispatching its
+                        // fork event. Consumers inherit the producer's ordering.
+                        const int64_t width = node->ne[0];
+                        quantize_row_q8_1_cuda((const float *) node->data, nullptr, q8_row, GGML_TYPE_Q8_0,
+                            width, width, width, width, GGML_PAD(width, MATRIX_ROW_PADDING),
+                            1, 1, 1, cuda_ctx->stream());
+                    }
+                    // Publish only if the co-producer actually ran. A unary
+                    // skipped by an earlier graph fusion gets the old quantizer.
+                    if (fused_silu_q8) q8plan->rows.emplace(node, silu_q8_row);
+                    if (verify_hc_q8 && fused_hc_q8) {
+                        ggml_cuda_verify_hc_pre_q8_1(*cuda_ctx, node, q8_row);
+                    }
+                }
+                if (ok && node->op == GGML_OP_MUL_MAT && node->src[0]->type == GGML_TYPE_Q8_0 &&
+                    (std::strncmp(node->name, "Qcur_full-", 10) == 0 ||
+                     std::strncmp(node->name, "Kcur-", 5) == 0 || std::strncmp(node->name, "Vcur-", 5) == 0)) {
+                    ggml_cuda_qkv_trace_mark(*cuda_ctx, node->name);
+                }
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
@@ -5306,7 +5629,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
     int cg_state = 0; // 0=disabled, 1=incompat, 2=warmup/reset, 3=capture, 4=replay
     if (graph_allowed && graph->is_enabled()) {
-        const bool graph_compatible = ggml_cuda_graph_check_compability(cgraph);
+        const bool graph_compatible = ggml_cuda_graph_check_indexed(cgraph, cuda_ctx->device);
         if (graph_compatible) {
             const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
 
@@ -5355,6 +5678,17 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    ggml_cuda_pool_alloc<char> q8_storage;
+    ggml_cuda_hc_q8_1_plan q8_plan{cuda_ctx->device, {}, {}};
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_hc_q8_1_prepare(*cuda_ctx, *cgraph, q8_plan, q8_storage);
+    }
+    struct q8_scope {
+        ggml_cuda_hc_q8_1_plan * previous = ggml_cuda_hc_q8_1_active;
+        ~q8_scope() { ggml_cuda_hc_q8_1_active = previous; }
+    } scope;
+    ggml_cuda_hc_q8_1_active = q8_plan.rows.empty() ? nullptr : &q8_plan;
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
