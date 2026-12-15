@@ -16,6 +16,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h"
 #ifdef GGML_USE_CUDA
 #include "ggml-cuda.h"
 #endif
@@ -1023,15 +1024,22 @@ public:
         return ctx_tgt ? ctx_tgt->expert_placement_snapshot() : std::vector<llama_moe_cache::placement>{};
     }
 
-    bool get_dense_activity(int32_t & n_layers, uint32_t & total_toks) const {
+    bool get_activity_range(int32_t & lo, int32_t & hi, int32_t & n_experts) const {
         if (!ctx_tgt) return false;
         const llama_model * mdl = llama_get_model(ctx_tgt);
         if (!mdl) return false;
-        n_layers = llama_model_n_layer(mdl);
+        llama_model_layer_range(mdl, &lo, &hi);
+        n_experts = llama_model_n_expert(mdl);
+        return hi > lo;
+    }
+
+    bool get_dense_activity(int32_t & lo, int32_t & hi, uint32_t & total_toks) const {
+        int32_t n_experts = 0;
+        if (!get_activity_range(lo, hi, n_experts) || n_experts > 1) return false;
         const auto perf = llama_perf_context(ctx_tgt);
         const int64_t tot = (int64_t) perf.n_p_eval + (int64_t) perf.n_eval;
         total_toks = (uint32_t) (tot > 0 ? tot : 0);
-        return n_layers > 0;
+        return true;
     }
 
 private:
@@ -1507,6 +1515,10 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
+#ifdef GGML_USE_CUDA
+        // Reset before the new context can capture a graph using the counters.
+        ggml_cuda_moe_freq_init(0, 0);
+#endif
         llama_init = common_init_from_params(params_base);
 
         model_tgt = llama_init->model();
@@ -1739,9 +1751,6 @@ private:
 
         illama_report_memory(ctx_tgt, "target", params_base.model.path);
         illama_report_memory(ctx_dft, "draft", params_base.speculative.draft.mparams.path);
-#ifdef GGML_USE_CUDA
-        ggml_cuda_moe_freq_init(0, 0);
-#endif
 
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
@@ -6125,6 +6134,8 @@ void server_routes::init_routes() {
             }
         }
         if (ctx_server.has_ctx_tgt()) {
+            int32_t lo = 0, hi = 0, n_experts = 0;
+            ctx_server.get_activity_range(lo, hi, n_experts);
             const auto snap = ctx_server.get_expert_placement_snapshot();
             json layers = json::array();
             int32_t max_exp = 0;
@@ -6162,12 +6173,15 @@ void server_routes::init_routes() {
 #ifdef GGML_USE_CUDA
             {
                 int32_t nl = 0, nx = 0;
-                if (ggml_cuda_moe_freq_read(&nl, &nx, nullptr, 0) && nl > 0 && nx > 1) {
-                    std::vector<uint32_t> buf((size_t) nl * (size_t) nx, 0);
-                    if (ggml_cuda_moe_freq_read(&nl, &nx, buf.data(), buf.size())) {
+                if (ggml_cuda_moe_freq_read(&nl, &nx, nullptr, 0) && nl > lo && nx > 1 && nx == n_experts) {
+                    // An in-flight prompt may publish another layer between the
+                    // dimension query and the copy. Size for this whole slice.
+                    std::vector<uint32_t> buf((size_t) std::max(nl, hi) * (size_t) n_experts, 0);
+                    if (ggml_cuda_moe_freq_read(&nl, &nx, buf.data(), buf.size()) &&
+                            nx == n_experts && (size_t) nl * (size_t) nx <= buf.size()) {
                         json cuda_layers = json::array();
                         std::vector<int> all_vram((size_t) nx, 0);
-                        for (int32_t l = 0; l < nl; ++l) {
+                        for (int32_t l = lo; l < std::min(nl, hi); ++l) {
                             const size_t base = (size_t) l * (size_t) nx;
                             std::vector<uint32_t> lf(buf.begin() + base, buf.begin() + base + nx);
                             cuda_layers.push_back({
@@ -6181,7 +6195,7 @@ void server_routes::init_routes() {
                                 {"ok", true},
                                 {"live", true},
                                 {"source", "ggml-cuda-vram"},
-                                {"n_layers", nl},
+                                {"n_layers", hi},
                                 {"n_experts", nx},
                                 {"layers", std::move(cuda_layers)},
                             });
@@ -6192,13 +6206,12 @@ void server_routes::init_routes() {
             }
 #endif
             {
-                int32_t nl = 0;
                 uint32_t toks = 0;
-                if (ctx_server.get_dense_activity(nl, toks) && nl > 0) {
+                if (ctx_server.get_dense_activity(lo, hi, toks)) {
                     json dense_layers = json::array();
                     const std::vector<int> one_tier = {0};
                     const std::vector<uint32_t> one_freq = {toks};
-                    for (int32_t l = 0; l < nl; ++l) {
+                    for (int32_t l = lo; l < hi; ++l) {
                         dense_layers.push_back({
                             {"layer", l},
                             {"tier", one_tier},
@@ -6209,7 +6222,7 @@ void server_routes::init_routes() {
                         {"ok", true},
                         {"live", true},
                         {"source", "llama-dense"},
-                        {"n_layers", nl},
+                        {"n_layers", hi},
                         {"n_experts", 1},
                         {"layers", std::move(dense_layers)},
                     });
@@ -6218,10 +6231,10 @@ void server_routes::init_routes() {
             }
             res->ok({
                 {"ok", true},
-                {"live", true},
-                {"source", "llama-moe-cache"},
-                {"n_layers", 0},
-                {"n_experts", 0},
+                {"live", false},
+                {"source", n_experts > 1 ? "moe-counters-unavailable" : "none"},
+                {"n_layers", hi},
+                {"n_experts", n_experts},
                 {"layers", json::array()},
             });
             return res;

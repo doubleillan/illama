@@ -50,6 +50,7 @@ import engines
 import llama_stages
 import illama_engine
 import illama_vision
+import placement_view
 import runtime_residency
 import standalone_layout as layout
 
@@ -2156,6 +2157,69 @@ class Controller:
             'sampled_at': time.time(),
         }
 
+    @staticmethod
+    def _merge_expert_activity(pc, samples):
+        by_layer, sources = {}, []
+        live = False
+        def detail(item):
+            # A dense layer summary can never replace per-expert counters.
+            return len(item.get('tier') or ()), sum(item.get('freq') or ())
+
+        for sample in samples:
+            if not isinstance(sample, dict) or not sample.get('layers'):
+                continue
+            live = live or bool(sample.get('live'))
+            if sample.get('source'):
+                sources.append(sample['source'])
+            for row in sample['layers']:
+                layer = row['layer']
+                previous = by_layer.get(layer)
+                if previous is None or detail(row) > detail(previous):
+                    by_layer[layer] = row
+        layers = [by_layer[key] for key in sorted(by_layer)]
+        return {'ok': True, 'live': live, 'source': '+'.join(dict.fromkeys(sources)) or 'idle', 'pc': pc,
+                'n_layers': layers[-1]['layer'] + 1 if layers else 0,
+                'n_experts': max((len(row.get('tier') or ()) for row in layers), default=0),
+                'layers': layers, 'sampled_at': time.time()}
+
+    def _stage_expert_activity(self, pid):
+        processes = tuple(getattr(getattr(self, 'stages', None), 'procs', ()))
+        samples = []
+        for process, log in processes:
+            if process.poll() is not None or (pid is not None and process.pid != pid):
+                continue
+            rows = {}
+            try:
+                lines = llama_stages.log_tail(log, 1 << 20).splitlines()
+            except OSError:
+                continue
+            # A single process can host several slices. Take the latest complete
+            # report for each layer, rather than only the last report in the log.
+            for line in reversed(lines):
+                if not line.startswith('ILLAMA_PLACEMENT '):
+                    continue
+                snapshot = placement_view.latest(line)
+                for row in (snapshot or {}).get('rows', ()):
+                    if row.get('kind') != 'layers' or row.get('layer', -1) < 0 or row.get('part') not in ('experts', 'expert_cache'):
+                        continue
+                    layer = row['layer']
+                    if layer in rows:
+                        continue
+                    freq = row.get('recent_freq') or []
+                    n_experts = max(len(freq), *(max(row.get(field) or [-1])+1
+                        for field in ('gpu_experts', 'ram_experts', 'file_experts')))
+                    if n_experts < 2:
+                        continue
+                    tiers = [2] * n_experts
+                    for index in row.get('ram_experts', ()):
+                        tiers[index] = 1
+                    for index in row.get('gpu_experts', ()):
+                        tiers[index] = 0
+                    rows[layer] = {'layer': layer, 'tier': tiers, 'freq': list(freq) + [0] * (n_experts - len(freq))}
+            if rows:
+                samples.append({'source': 'stage-telemetry', 'live': True, 'layers': list(rows.values())})
+        return samples
+
     def expert_activity(self, body=None):
         body = body or {}
         pc = body.get('pc')
@@ -2165,47 +2229,13 @@ class Controller:
         if pc == 'all':
             with self.guard:
                 nodes = [copy.deepcopy(n) for n in self.saved['nodes']]
-            merged = {}
-            any_live = False
-            sources = []
-            local_res = self.expert_activity({'pc': 'local'})
-            if local_res and local_res.get('layers'):
-                any_live = any_live or bool(local_res.get('live'))
-                if local_res.get('source'):
-                    sources.append(local_res['source'])
-                for row in local_res['layers']:
-                    merged[row['layer']] = row
+            samples = [self.expert_activity({'pc': 'local'})]
             for node in nodes:
                 try:
-                    r = remote(node, 'residency/expert-activity', {'pid': None}, timeout=1.2)
+                    samples.append(remote(node, 'residency/expert-activity', {'pid': None}, timeout=1.2))
                 except Exception:
-                    r = None
-                if isinstance(r, dict) and r.get('layers'):
-                    any_live = any_live or bool(r.get('live'))
-                    if r.get('source'):
-                        sources.append(r['source'])
-                    for row in r['layers']:
-                        l_idx = row['layer']
-                        if l_idx not in merged:
-                            merged[l_idx] = row
-                        else:
-                            cur = merged[l_idx]
-                            cur_sum = sum(cur.get('freq') or ())
-                            new_sum = sum(row.get('freq') or ())
-                            if new_sum > cur_sum:
-                                merged[l_idx] = row
-            layers_out = [merged[k] for k in sorted(merged)]
-            max_exp = max((len(r.get('tier') or ()) for r in layers_out), default=0)
-            return {
-                'ok': True,
-                'live': any_live,
-                'source': '+'.join(dict.fromkeys(sources)) or 'idle',
-                'pc': 'all',
-                'n_layers': (layers_out[-1]['layer'] + 1) if layers_out else 0,
-                'n_experts': max_exp,
-                'layers': layers_out,
-                'sampled_at': time.time(),
-            }
+                    pass
+            return self._merge_expert_activity('all', samples)
         if pc and pc != 'local':
             with self.guard:
                 node = next((copy.deepcopy(n) for n in self.saved['nodes'] if n['id'] == pc), None)
@@ -2214,7 +2244,7 @@ class Controller:
             try:
                 res = remote(node, 'residency/expert-activity', {'pid': pid}, timeout=1.5)
                 if isinstance(res, dict):
-                    res.setdefault('pc', pc)
+                    res['pc'] = pc
                     res.setdefault('sampled_at', time.time())
                     return res
             except Exception:
@@ -2222,6 +2252,7 @@ class Controller:
             return {'ok': True, 'live': False, 'source': 'fallback', 'pc': pc, 'layers': [], 'sampled_at': time.time()}
         llama_obj = getattr(self, 'llama', None)
         backends = [llama_obj, getattr(getattr(self, 'preset_head', None), 'backend', None)]
+        samples = self._stage_expert_activity(pid)
         # 1) Check running native backend (pure-RAM named shared memory — zero disk writes).
         for b in backends:
             native = getattr(b, 'native', None)
@@ -2230,34 +2261,18 @@ class Controller:
                 if pid is None or nproc.pid == pid:
                     snap = self._read_native_activity(nproc.pid)
                     if snap:
-                        snap['pc'] = pc or 'local'
-                        return snap
+                        samples.append(snap)
         # 2) Check running HTTP llama-server backend.
         chosen = None
-        fallback = None
         for b in backends:
             proc = getattr(b, 'proc', None)
             port = getattr(b, 'port', None)
             if proc is not None and proc.poll() is None and port:
-                if fallback is None:
-                    fallback = b
                 if pid is None or proc.pid == pid:
                     chosen = b
                     break
         if chosen is None:
-            chosen = fallback
-        if chosen is None and llama_obj is not None and getattr(llama_obj, 'remote_head', None) is not None:
-            try:
-                rh_node = llama_obj.remote_head.node
-                res = remote(rh_node, 'residency/expert-activity', {'pid': None}, timeout=1.5)
-                if isinstance(res, dict):
-                    res.setdefault('pc', pc or 'local')
-                    res.setdefault('sampled_at', time.time())
-                    return res
-            except Exception:
-                pass
-        if chosen is None:
-            return {'ok': True, 'live': False, 'source': 'idle', 'pc': pc or 'local', 'layers': [], 'sampled_at': time.time()}
+            return self._merge_expert_activity(pc or 'local', samples)
         url = f'http://127.0.0.1:{chosen.port}/illama/experts/activity'
         req = urllib.request.Request(url, method='GET')
         try:
@@ -2267,12 +2282,16 @@ class Controller:
                 data['pc'] = pc or 'local'
                 data['pid'] = chosen.proc.pid
                 data['sampled_at'] = time.time()
+                if samples:
+                    return self._merge_expert_activity(pc or 'local', [*samples, data])
                 return data
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            if exc.code == 404 and not samples:
                 return {'ok': True, 'live': False, 'source': 'legacy-engine', 'pc': pc or 'local', 'pid': chosen.proc.pid, 'layers': [], 'sampled_at': time.time()}
         except Exception:
             pass
+        if samples:
+            return self._merge_expert_activity(pc or 'local', samples)
         return {'ok': True, 'live': False, 'source': 'fallback', 'pc': pc or 'local', 'layers': [], 'sampled_at': time.time()}
 
     def rank_order(self, body):

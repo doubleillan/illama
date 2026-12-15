@@ -2323,12 +2323,6 @@ static __global__ void k_ggml_moe_freq_inc(uint32_t * __restrict__ layer_freq, c
     }
 }
 
-static __global__ void k_ggml_dense_freq_inc(uint32_t * __restrict__ layer_freq, uint32_t n_tok) {
-    if (threadIdx.x == 0 && n_tok > 0) {
-        atomicAdd(layer_freq, n_tok);
-    }
-}
-
 namespace {
 struct GgmlCudaMoeFreqState {
     std::mutex mu;
@@ -2437,36 +2431,43 @@ extern "C" bool ggml_cuda_moe_freq_read(int32_t * out_n_layers, int32_t * out_n_
     return ok;
 }
 
-static void ggml_cuda_moe_freq_record(ggml_backend_cuda_context & ctx, const struct ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[2] || dst->src[2]->type != GGML_TYPE_I32) return;
+static int ggml_cuda_moe_freq_layer(const ggml_tensor * dst) {
+    if (!dst || dst->op != GGML_OP_MUL_MAT_ID || !dst->src[0] || !dst->src[2] || dst->src[2]->type != GGML_TYPE_I32) return -1;
     int layer = -1;
-    if (dst->name[0] && std::sscanf(dst->name, "ffn_moe_down-%d", &layer) == 1) {
-        // Matched via graph callback tensor name (works even when down_exps is a view).
-    } else {
+    if (std::sscanf(dst->name, "ffn_moe_down-%d", &layer) != 1) {
         const char * name = dst->src[0]->name;
-        if (!name || !std::strstr(name, "ffn_down_exps")) return;
-        if (std::sscanf(name, "blk.%d.", &layer) != 1) return;
+        if (!std::strstr(name, "ffn_down_exps") || std::sscanf(name, "blk.%d.", &layer) != 1) return -1;
     }
-    if (layer < 0 || layer >= 256) return;
+    return layer >= 0 && layer < 256 ? layer : -1;
+}
+
+static void ggml_cuda_moe_freq_prepare(ggml_backend_cuda_context & ctx, int32_t nx) {
+    if (nx <= 1 || nx > 16384) return;
+    std::lock_guard<std::mutex> lk(g_moe_freq.mu);
+    // Never free or resize a buffer already referenced by a captured graph.
+    if (g_moe_freq.d_freq) return;
+    constexpr int32_t layers = 256;
+    const size_t bytes = (size_t) layers * (size_t) nx * sizeof(uint32_t);
+    uint32_t * buffer = nullptr;
+    if (cudaMalloc((void **) &buffer, bytes) != cudaSuccess) return;
+    if (cudaMemsetAsync(buffer, 0, bytes, ctx.stream()) != cudaSuccess) {
+        cudaFree(buffer);
+        return;
+    }
+    g_moe_freq.d_freq = buffer;
+    g_moe_freq.device = ctx.device;
+    g_moe_freq.max_layers = layers;
+    g_moe_freq.n_experts = nx;
+}
+
+static void ggml_cuda_moe_freq_record(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    const int layer = ggml_cuda_moe_freq_layer(dst);
+    if (layer < 0) return;
     const int32_t nx = (int32_t) dst->src[0]->ne[2];
-    if (nx <= 0 || nx > 16384) return;
-    if (!g_moe_freq.d_freq || g_moe_freq.n_experts != nx || layer >= g_moe_freq.max_layers) {
+    if (!g_moe_freq.d_freq) {
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-            return;
-        }
-        std::lock_guard<std::mutex> lk(g_moe_freq.mu);
-        if (!g_moe_freq.d_freq || g_moe_freq.n_experts != nx || layer >= g_moe_freq.max_layers) {
-            const int32_t alloc_layers = std::max<int32_t>(128, layer + 1);
-            if (g_moe_freq.d_freq) { cudaFree(g_moe_freq.d_freq); g_moe_freq.d_freq = nullptr; }
-            if (cudaMalloc((void **) &g_moe_freq.d_freq, (size_t) alloc_layers * (size_t) nx * sizeof(uint32_t)) == cudaSuccess) {
-                cudaMemsetAsync(g_moe_freq.d_freq, 0, (size_t) alloc_layers * (size_t) nx * sizeof(uint32_t), ctx.stream());
-                g_moe_freq.device = ctx.device;
-                g_moe_freq.max_layers = alloc_layers;
-                g_moe_freq.n_experts = nx;
-                g_moe_freq.max_layer_seen = -1;
-                std::memset(g_moe_freq.layer_seen, 0, sizeof(g_moe_freq.layer_seen));
-            }
+        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+            ggml_cuda_moe_freq_prepare(ctx, nx);
         }
     }
     if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers || g_moe_freq.n_experts != nx || g_moe_freq.device != ctx.device) return;
@@ -2480,42 +2481,6 @@ static void ggml_cuda_moe_freq_record(ggml_backend_cuda_context & ctx, const str
             n_ids,
             nx);
     }
-}
-
-static void ggml_cuda_dense_freq_record(ggml_backend_cuda_context & ctx, const struct ggml_tensor * dst) {
-    if (!dst || !dst->src[0] || !dst->src[1]) return;
-    // Never overwrite an active MoE counter (n_experts > 1) on hybrid/MoE models that also have shared/dense FFN.
-    if (g_moe_freq.d_freq && g_moe_freq.n_experts > 1) return;
-    const char * name = dst->src[0]->name;
-    if (!name || !std::strstr(name, "ffn_down.weight")) return;
-    int layer = -1;
-    if (std::sscanf(name, "blk.%d.", &layer) != 1 || layer < 0 || layer >= 256) return;
-    const int32_t nx = 1;
-    if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers) {
-        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(ctx.stream(), &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-            return;
-        }
-        std::lock_guard<std::mutex> lk(g_moe_freq.mu);
-        if (g_moe_freq.d_freq && g_moe_freq.n_experts > 1) return;
-        if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers) {
-            const int32_t alloc_layers = std::max<int32_t>(128, layer + 1);
-            if (g_moe_freq.d_freq) { cudaFree(g_moe_freq.d_freq); g_moe_freq.d_freq = nullptr; }
-            if (cudaMalloc((void **) &g_moe_freq.d_freq, (size_t) alloc_layers * sizeof(uint32_t)) == cudaSuccess) {
-                cudaMemsetAsync(g_moe_freq.d_freq, 0, (size_t) alloc_layers * sizeof(uint32_t), ctx.stream());
-                g_moe_freq.device = ctx.device;
-                g_moe_freq.max_layers = alloc_layers;
-                g_moe_freq.n_experts = nx;
-                g_moe_freq.max_layer_seen = -1;
-                std::memset(g_moe_freq.layer_seen, 0, sizeof(g_moe_freq.layer_seen));
-            }
-        }
-    }
-    if (!g_moe_freq.d_freq || layer >= g_moe_freq.max_layers || g_moe_freq.n_experts != 1 || g_moe_freq.device != ctx.device) return;
-    g_moe_freq.layer_seen[layer] = 1;
-    if (layer > g_moe_freq.max_layer_seen) g_moe_freq.max_layer_seen = layer;
-    const uint32_t n_tok = (uint32_t) std::max<int64_t>(1, dst->src[1]->ne[1]);
-    k_ggml_dense_freq_inc<<<1, 1, 0, ctx.stream()>>>(g_moe_freq.d_freq + (size_t) layer, n_tok);
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
@@ -2712,7 +2677,6 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_MUL_MAT:
             ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
-            ggml_cuda_dense_freq_record(ctx, dst);
             break;
         case GGML_OP_MUL_MAT_ID:
             ggml_cuda_mul_mat_id(ctx, dst);
@@ -5416,7 +5380,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     for (int k = 0; k <= nodes_to_skip; ++k) {
                         const ggml_tensor * fn = cgraph->nodes[i + k];
                         if (fn->op == GGML_OP_MUL_MAT_ID) ggml_cuda_moe_freq_record(*cuda_ctx, fn);
-                        else if (fn->op == GGML_OP_MUL_MAT) ggml_cuda_dense_freq_record(*cuda_ctx, fn);
                     }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -5691,6 +5654,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_cuda_hc_q8_1_active = q8_plan.rows.empty() ? nullptr : &q8_plan;
 
     if (use_cuda_graph && cuda_graph_update_required) {
+        if (!g_moe_freq.d_freq) {
+            for (int i = 0; i < cgraph->n_nodes; ++i) {
+                const auto * node = cgraph->nodes[i];
+                if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cuda_moe_freq_layer(node) >= 0) {
+                    ggml_cuda_moe_freq_prepare(*cuda_ctx, (int32_t) node->src[0]->ne[2]);
+                    break;
+                }
+            }
+        }
         // Start CUDA graph capture
         {
             std::lock_guard<std::mutex> lock(ggml_cuda_lock);

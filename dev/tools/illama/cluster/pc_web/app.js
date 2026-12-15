@@ -1550,30 +1550,33 @@ function expertLiveSyncFromMonitor(){
 async function pollExpertActivity(force=false){
  if(!csrf||expertLive.inFlight)return;
  if(!force&&(!isExpertLiveActive()||residencyPaused))return;
+ const pc=expertLive.pcId;
  expertLive.inFlight=true;
  try{
-  const res=await api('/api/residency/expert-activity',{pc:expertLive.pcId});
+  const res=await api('/api/residency/expert-activity',{pc});
+  if(pc!==expertLive.pcId)return;
   if(res&&res.live&&Array.isArray(res.layers)&&res.layers.length){
-   if(res.n_experts===1){
+    if(pc==='all'||res.layers.some(l=>l.tier?.length===1)){
     const pcs=residencyPcs||[];
-    const target=expertLive.pcId==='all'?pcs:(pcs.find(p=>(p.id||'local')===expertLive.pcId)||pcs[0]);
+     const target=pc==='all'?pcs:(pcs.find(p=>(p.id||'local')===pc)||pcs[0]);
     const fb=expertLiveFallbackLayers(target);
-    const fbMap=new Map(fb.layers.map(l=>[l.layer,l]));
-    res.layers=res.layers.map(l=>{
-     const meta=fbMap.get(l.layer);
-     if(meta&&meta.tier.length>1){
-      const c=l.freq?.[0]||0;
-      return {layer:l.layer,tier:meta.tier,freq:new Array(meta.tier.length).fill(c),names:meta.names};
+     if(res.source==='llama-dense'&&!fb.isDense&&fb.layers.length){
+      ingestExpertActivity({live:false,source:'snapshot',layers:fb.layers});
+      return;
      }
-     return l;
-    });
+    const layers=new Map(res.layers.map(l=>[l.layer,l]));
+    for(const meta of fb.layers){
+     const live=layers.get(meta.layer);
+     if(meta.tier.length>1&&(!live||live.tier?.length===1))layers.set(meta.layer,meta);
+    }
+    res.layers=[...layers.values()].sort((a,b)=>a.layer-b.layer);
    }
    ingestExpertActivity(res);
   }else{
    expertLive.isLive=false;
    expertLive.source=res?.source||'fallback';
    const pcs=residencyPcs||[];
-   const target=expertLive.pcId==='all'?pcs:(pcs.find(p=>(p.id||'local')===expertLive.pcId)||pcs[0]);
+   const target=pc==='all'?pcs:(pcs.find(p=>(p.id||'local')===pc)||pcs[0]);
    const fb=expertLiveFallbackLayers(target);
    ingestExpertActivity({live:false,source:fb.isDense?'dense':expertLive.source,layers:fb.layers});
   }
@@ -1710,7 +1713,7 @@ function updateExpertLiveSelectors(){
  }
  if(layerSel){
   const ls=expertLive.layers||[];
-  const sig=ls.map(l=>l.layer).join(',');
+  const sig=ls.map(l=>`${l.layer}:${l.tier?.length||0}`).join(',');
   if(layerSel.dataset.sig!==sig){
    layerSel.dataset.sig=sig;
    const opts=[el('option','','전체 레이어')];
