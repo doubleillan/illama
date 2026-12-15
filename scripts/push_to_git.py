@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 import zipfile
 
@@ -25,9 +28,14 @@ LAUNCHER = {"PUSH-GIT.bat", "scripts/push_to_git.py"}
 
 
 def git(*args):
-    return subprocess.check_output(
-        ["git", "-c", "core.quotePath=false", *args], cwd=ROOT, encoding="utf-8"
-    ).rstrip("\n")
+    result = subprocess.run(
+        ["git", "-c", "core.quotePath=false", *args], cwd=ROOT,
+        encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, capture_output=True,
+    )
+    if result.stderr:
+        print(result.stderr.rstrip("\n"), file=sys.stderr)
+    result.check_returncode()
+    return result.stdout.rstrip("\n")
 
 
 def check_remote():
@@ -43,35 +51,93 @@ def check_remote():
             raise RuntimeError("진행 중인 Git 작업을 먼저 마무리하세요.")
 
 
-def select_changes(preview):
+def show_changes():
     print(f"배포 대상  {REPO}  →  main + GitHub Releases")
     status = git("status", "--short", "--untracked-files=no")
     print(status or "추적 파일 변경 없음")
-    if any(line[0] != " " and line[1] != " " for line in status.splitlines()):
-        raise RuntimeError("일부만 스테이징된 파일이 있습니다. 커밋할 내용을 먼저 정리하세요.")
     new = set(git("ls-files", "--others", "--exclude-standard", "-z").split("\0")) - {""}
     selected = sorted(new & LAUNCHER)
     for name in selected:
         print(f" A {name}")
-    optional = sorted(new - LAUNCHER)
+    optional = new - LAUNCHER
     if optional:
-        print(f"새 파일 {len(optional)}개는 기본 제외됩니다.")
-        if not preview and input("추가할 파일을 고르려면 +, 그대로 진행하려면 Enter > ").strip() == "+":
-            for i, path in enumerate(optional, 1):
-                print(f"{i:4}  {path}")
-            numbers = input("포함할 번호를 쉼표로 구분하세요. Enter는 모두 제외 > ").strip()
-            if numbers:
-                ids = sorted({int(n) for n in numbers.split(",")})
-                if ids[0] < 1 or ids[-1] > len(optional):
-                    raise ValueError("목록에 없는 번호입니다.")
-                selected.extend(optional[i - 1] for i in ids)
+        print(f"스테이징하지 않은 새 파일 {len(optional)}개를 제외합니다.")
     ahead = git("log", "--oneline", "origin/main..HEAD")
     if ahead:
         print("아직 푸시하지 않은 커밋\n" + ahead)
-    for name in selected:
-        if name not in LAUNCHER:
-            print(f" A {name}")
     return selected
+
+
+class LoggedStream:
+    def __init__(self, stream, log):
+        self.stream = stream
+        self.log = log
+
+    def write(self, text):
+        self.log.write(text)
+        return self.stream.write(text)
+
+    def flush(self):
+        self.log.flush()
+        self.stream.flush()
+
+
+@contextmanager
+def deployment_output():
+    import msvcrt
+
+    build_dir = ROOT / "build"
+    build_dir.mkdir(exist_ok=True)
+    with (build_dir / "push-git.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("이미 PUSH-GIT 배포가 실행 중입니다.") from exc
+        log_path = build_dir / "push-git.log"
+        with log_path.open("w", encoding="utf-8", buffering=1) as log:
+            with redirect_stdout(LoggedStream(sys.stdout, log)), redirect_stderr(LoggedStream(sys.stderr, log)):
+                print(f"[illama] 배포 로그 {log_path}")
+                yield
+
+
+def build_engine_targets(command, build_dir):
+    log_path = build_dir / "push-git-build.log"
+    with log_path.open("wb") as log:
+        for attempt in range(2):
+            blocked = set()
+            with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                for line in proc.stdout:
+                    log.write(line)
+                    try:
+                        text = line.decode("utf-8")
+                    except UnicodeDecodeError:
+                        text = line.decode("mbcs", errors="replace")
+                    print(text.rstrip("\r\n"), flush=True)
+                    if match := re.search(rb"""\bLNK1104:\s*['"]([^'"]+)['"]""", line):
+                        name = match[1].replace(b"\\", b"/").rsplit(b"/", 1)[-1].lower()
+                        blocked.update(exe for exe in ENGINES if exe.encode("ascii") == name)
+                code = proc.wait()
+            if code == 0:
+                return
+            if attempt or not blocked:
+                raise RuntimeError(f"CUDA 엔진 빌드가 실패했습니다 (종료 코드 {code}). 빌드 로그 {log_path}")
+
+            # A running build-tree executable can prevent MSVC from replacing it.
+            # Preserve that image under a different NTFS name without stopping it.
+            for exe in sorted(blocked):
+                output = build_dir / exe
+                if output.is_file():
+                    backup = output.with_suffix(f".link-backup-{time.time_ns()}.exe")
+                    try:
+                        os.rename(output, backup)
+                    except OSError as exc:
+                        raise RuntimeError(f"빌드 출력 파일의 이름을 바꾸지 못했습니다. {output} · {exc} · 빌드 로그 {log_path}") from exc
+            message = f"[illama] 빌드 출력 파일을 열지 못했습니다. 한 번 다시 빌드합니다 ({', '.join(sorted(blocked))})."
+            print(message, flush=True)
+            log.write((message + "\n").encode("utf-8"))
+            log.flush()
+            time.sleep(1)
 
 
 def build():
@@ -93,9 +159,8 @@ def build():
         vcvars = next(vs.glob("*/VC/Auxiliary/Build/vcvars64.bat"), None)
         if not vcvars:
             raise RuntimeError("Visual Studio 2022의 x64 Native Tools 명령 프롬프트에서 실행하세요.")
-        subprocess.run(f'cmd.exe /d /c call "{vcvars}" >nul && {" ".join(command)}', cwd=ROOT, check=True)
-    else:
-        subprocess.run(command, cwd=ROOT, check=True)
+        command = f'cmd.exe /d /c call "{vcvars}" >nul && {" ".join(command)}'
+    build_engine_targets(command, cache.parent)
     for exe in ENGINES:
         updater.hotswap_binary(ROOT / "build" / exe, package.BIN_DIR / exe)
     package.main()
@@ -172,23 +237,10 @@ def verify(tag=None, digest=None):
     print(f"[OK] {latest['tag_name']} 다운로드 및 실행 파일 일치 확인")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--dry-run", action="store_true", help="배포 대상만 표시")
-    modes.add_argument("--verify", action="store_true", help="최신 GitHub 실행 파일을 로컬과 비교")
-    args = parser.parse_args()
-    if args.verify:
-        verify()
-        return
+def deploy():
     check_remote()
     before = git("status", "--porcelain", "-z", "--untracked-files=no")
-    selected = select_changes(args.dry_run)
-    if args.dry_run:
-        return
-    if input("위 변경 사항을 커밋하고 엔진과 함께 GitHub에 게시할까요? [y/N] ").strip().lower() != "y":
-        print("취소했습니다.")
-        return
+    selected = show_changes()
     head = git("rev-parse", "HEAD")
     remote = api("/commits/main")["sha"]
     if subprocess.run(["git", "merge-base", "--is-ancestor", remote, head], cwd=ROOT).returncode:
@@ -200,8 +252,6 @@ def main():
         git("--literal-pathspecs", "add", "--", *selected)
     tree = git("write-tree")
     changed = tree != git("rev-parse", "HEAD^{tree}")
-    if changed:
-        message = input("커밋 메시지 (Enter로 자동 작성) > ").strip() or f"Update illama {datetime.datetime.now():%Y-%m-%d %H:%M}"
     print("[1/4] CUDA 엔진 빌드 및 ZIP 생성")
     digest = build()
     check_remote()
@@ -209,6 +259,7 @@ def main():
         raise RuntimeError("빌드 중 파일이나 커밋이 변경되었습니다. 변경 내역을 확인하고 다시 실행하세요.")
     print("[2/4] 소스 푸시")
     if changed:
+        message = f"Update illama {datetime.datetime.now():%Y-%m-%d %H:%M}"
         print(git("commit", "-m", message))
     commit = git("rev-parse", "HEAD")
     if git("rev-parse", "HEAD^{tree}") != tree:
@@ -222,10 +273,35 @@ def main():
     print("[OK] 배포 완료. 원격 PC에서 UPDATE-GIT.bat을 실행하세요.")
 
 
-if __name__ == "__main__":
+def report_errors(action):
     try:
-        main()
-    except (KeyboardInterrupt, EOFError):
-        sys.exit("작업이 중단되었습니다.")
+        return action() or 0
+    except KeyboardInterrupt:
+        print("작업이 중단되었습니다.", file=sys.stderr)
+        return 130
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
-        sys.exit(f"[illama] {exc}")
+        print(f"[illama] {exc}", file=sys.stderr)
+        return 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dry-run", action="store_true", help="배포 대상만 표시")
+    modes.add_argument("--verify", action="store_true", help="최신 GitHub 실행 파일을 로컬과 비교")
+    args = parser.parse_args(argv)
+    os.environ["GIT_TERMINAL_PROMPT"] = "0"
+    os.environ["GCM_INTERACTIVE"] = "never"
+    if args.verify:
+        verify()
+        return 0
+    if args.dry_run:
+        check_remote()
+        show_changes()
+        return 0
+    with deployment_output():
+        return report_errors(deploy)
+
+
+if __name__ == "__main__":
+    sys.exit(report_errors(main))

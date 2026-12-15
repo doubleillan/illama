@@ -66,6 +66,37 @@ int main()try {
     }
     std::vector<std::pair<int32_t,int32_t>> rank;
     for(int e=0;e<8;++e)rank.emplace_back(0,e);
+    // A fully cached stage has an empty RAM complement even without a rank file.
+    // The stage can also build the RAM side separately before opening its cache.
+    const std::vector<std::pair<int32_t,int32_t>> local_rank{{0,0},{0,1}};
+    for (bool prebuild_ram : {false, true}) {
+        MoeMoeConfig c;
+        c.threads=1; c.slots=2; c.arena_skip_resident=true; c.dynamic_arena=true;
+        c.arena_gib=c.max_arena_gib=0.125;
+        c.mem_floor_gib=1;
+        IllamaMoeTier tier;
+        check(tier.init(g,&src,c,err),err.c_str());
+        const int reads_before=src.reads.load();
+        if (prebuild_ram) check(tier.build_arena_ranked(local_rank,err),err.c_str());
+        check(tier.seed_from_ranked(local_rank,err),err.c_str());
+        check(tier.resident()==2 && tier.resident(0,0) && tier.resident(0,1),"full stage GPU residency");
+        check(tier.arena_experts()==0 && tier.arena_gib()==0,"empty RAM complement allocated an arena");
+        check(src.reads.load()==reads_before+2,"fully cached stage reread GPU or out-of-stage experts");
+    }
+    {
+        MoeMoeConfig c;
+        c.threads=1; c.slots=2; c.arena_skip_resident=true; c.ranked_residency=true;
+        c.arena_gib=c.max_arena_gib=0.125;
+        c.mem_floor_gib=1;
+        IllamaMoeTier tier;
+        check(tier.init(g,&src,c,err),err.c_str());
+        check(tier.build_arena_ranked(local_rank,err),err.c_str());
+        check(tier.arena_experts()==0,"prebuild should reserve no RAM for an entirely planned GPU stage");
+        tier.set_slot_gib((src.data[0].size()+255)/256*256/1073741824.0);
+        check(tier.seed_from_ranked(local_rank,err),err.c_str());
+        check(tier.resident()==1 && tier.resident(0,0),"actual GPU slot count");
+        check(tier.arena_experts()==1 && tier.in_arena(0,1),"RAM complement ignored the actual GPU slot count");
+    }
     double worst=0;
     for(bool ranked:{false,true})for(bool gpu_adapt:{false,true})for(bool ram_adapt:{false,true}) {
         MoeMoeConfig c;c.threads=1;c.slots=2;c.pf_b=0;c.pcie_frac=1;c.tier_batch_pcie=1;

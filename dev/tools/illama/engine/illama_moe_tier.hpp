@@ -439,7 +439,8 @@ public:
     bool init(const MoeMoeGeom& geom, MoeBlobSource* blobs, const MoeMoeConfig& cfg, std::string& err);
 
     /// Builds the host arena, in `ranked` order, up to the configured budget.  Called by the seed functions with
-    /// the routing profile, or with every (layer, expert) in index order by a caller that has none; public so a
+    /// the routing profile, or with every (layer, expert) in index order by a caller that has none. An empty
+    /// list allocates no expert payload. This method is public so a
     /// test can force it.  The first build wins: a second call with a ranking after a ranked build is a no-op
     /// (the same rule the cache follows, where the first seed takes the free slots), so a re-seed re-fills the
     /// cache and never re-reads the arena.

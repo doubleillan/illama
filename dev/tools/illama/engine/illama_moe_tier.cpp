@@ -2144,7 +2144,8 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
     // re-read up to 72 GiB of the model for no change in behaviour.  Neither has a re-seed with a ranking when the
     // arena was already built from one: the first ranking wins, exactly as it does for the cache, where `admit`
     // hands out the free slots to the first seed and never evicts.
-    if (gp.arena.built && (im_->cfg.ranked_residency || gp.arena.used >= total || (gp.arena.from_ranked && !ranked.empty()))) return true;
+    if (gp.arena.built && gp.arena.used > 0 &&
+        (im_->cfg.ranked_residency || gp.arena.used >= total || (gp.arena.from_ranked && !ranked.empty()))) return true;
     gp.arena.close();
 
     const double budget_gib = std::min(im_->cfg.arena_gib, im_->cfg.max_arena_gib);
@@ -2175,19 +2176,14 @@ bool IllamaMoeTier::build_arena(const std::vector<std::pair<int32_t, int32_t>>& 
         const uint64_t fits=available>reserve+extra?available-reserve-extra:0;
         if(cap_bytes>fits){std::fprintf(stderr,"arena: initial budget capped by physical RAM reserve and read buffers: %.3f -> %.3f GiB\n",cap_bytes/1073741824.0,fits/1073741824.0);cap_bytes=fits;}
     }
-    std::vector<std::pair<int32_t, int32_t>> order = ranked;
-    if (order.empty() && !im_->cfg.ranked_residency) {
-        order.reserve((size_t) total);
-        for (int64_t e = 0; e < im_->g.n_experts; ++e)
-            for (int64_t l = 0; l < im_->g.n_layers; ++l)
-                if (im_->g.routed(l)) order.push_back({(int32_t) l, (int32_t) e});
-    }
+    // The caller has already selected this stage's RAM candidates. An empty
+    // list is valid, for example when every local expert is held in VRAM.
     gp.arena.slot_of.assign((size_t) total, -1);
     gp.arena.off.assign(1, 0);
     std::vector<std::pair<int32_t, int32_t>> first;
-    first.reserve(order.size());
+    first.reserve(ranked.size());
     std::vector<int32_t> ram_count((size_t) im_->g.n_layers);
-    for (const auto& le : order) {
+    for (const auto& le : ranked) {
         const int64_t l = le.first, e = le.second;
         if (l < 0 || l >= im_->g.n_layers || e < 0 || e >= im_->g.n_experts) continue;
         if (!im_->g.routed(l)) continue;
@@ -2560,13 +2556,27 @@ bool IllamaMoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_
     if (!remote_build(*im_, drop_excluded(*im_, ranked_all), err)) return false;
     auto ranked = drop_remote(*im_, drop_excluded(*im_, ranked_all));
     im_->residency_rank=ranked;
-    if (!build_arena(arena_order(*im_, ranked), err)) return false;
-    auto finish_seed=[&] { return !im_->cfg.ranked_residency || reconcile_ranked_arena(UINT64_MAX,err); };
 #if !defined(ILLAMA_MOE_CUDA)
     (void) ranked;
     err = "the VRAM cache needs the CUDA tier (compiled without ILLAMA_MOE_CUDA)";
     return false;
 #else
+    // With no RAM payload to preserve, allocate from the actual GPU complement.
+    // A prebuilt empty arena may have assumed a different GPU slot count.
+    const bool seed_ram_after_gpu = im_->cfg.arena_skip_resident && im_->gpu && im_->gpu->arena.used == 0;
+    if (!seed_ram_after_gpu && !build_arena(arena_order(*im_, ranked), err)) return false;
+    auto finish_seed = [&] {
+        if (seed_ram_after_gpu) {
+            auto ram = im_->residency_rank;
+            std::erase_if(ram, [&](const auto& le) { return resident(le.first, le.second); });
+            if (!build_arena(ram, err)) return false;
+        }
+        const bool gpu_ram_overlap = !seed_ram_after_gpu && im_->cfg.arena_skip_resident &&
+            std::any_of(im_->residency_rank.begin(), im_->residency_rank.end(), [&](const auto& le) {
+                return resident(le.first, le.second) && in_arena(le.first, le.second);
+            });
+        return (!im_->cfg.ranked_residency && !gpu_ram_overlap) || reconcile_ranked_arena(UINT64_MAX, err);
+    };
     if (!im_->layer_slot_limits.empty()) {
         std::vector<int32_t> count((size_t) im_->g.n_layers);
         std::erase_if(ranked, [&](const auto& le) {
@@ -2791,7 +2801,7 @@ bool IllamaMoeTier::seed_from_ranked(const std::vector<std::pair<int32_t, int32_
 
 bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bool retain_only) {
 #if defined(ILLAMA_MOE_CUDA)
-    if((!im_->cfg.ranked_residency && !retain_only) || !im_->gpu || !im_->gpu->arena.base)return true;
+    if(!im_->gpu || !im_->gpu->arena.base)return true;
     auto& a=im_->gpu->arena;
     if(cudaDeviceSynchronize()!=cudaSuccess){err="ranked RAM reconciliation: pending CUDA work failed";return false;}
     im_->pf_n=0;
@@ -2830,7 +2840,7 @@ bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bo
     if(a.is_segmented()) {
         // Fast O(N) path for retain_only (e.g. VRAM resize_cache promoting a few dozen experts):
         // simply unmap newly GPU-resident duplicates without memmoving 37+ GiB of RAM!
-        if(retain_only) {
+        if(retain_only || !a.extra_pinned.empty()) {
             const auto t0=now_ms();
             int64_t dropped=0, kept_cnt=0;
             for(size_t id=0;id<a.slot_of.size();++id) {
@@ -2909,6 +2919,9 @@ bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bo
         a.bytes=a.off.back();
         a.from_ranked=true;
         if(!retain_only) a.file_tier=std::max<int64_t>(0,(int64_t)candidates.size()-(int64_t)gpu.size()-a.used);
+        const uint64_t keep = a.slot_seg.empty() ? 0 : (uint64_t(a.slot_seg.back()) + 1) * seg_sz;
+        if (!a.owner->shrink(keep, err)) return false;
+        a.base = a.owner->base;
         std::fprintf(stderr,"ranked RAM reconcile (segmented): %lld experts, reused %.3f GiB, read %.3f GiB, %.1f ms\n",
             (long long)a.used,reused/1073741824.0,loaded/1073741824.0,now_ms()-t0);
         return true;
