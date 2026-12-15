@@ -55,6 +55,7 @@ public:
         o.draft_confidence = set.draft_confidence;   // exactly the coordinator's value, not its decimal text
         o.layer_lo = lo_ = set.lo; o.layer_hi = hi_ = set.hi;
         s_ = std::make_unique<cluster::Stage>(o);
+        stage_activity_.open(occurrence_, lo_, hi_, *s_->tier);
         if (hi_ < (int) g_.n_layer)
             for (auto l : g_.stage_import_layers(hi_, g_.n_layer)) (l >= lo_ ? produce_ : after_).push_back(l);
         const char * async = std::getenv("ILLAMA_CLUSTER_ASYNC_KV");
@@ -147,6 +148,7 @@ public:
         s_->history.insert(s_->history.end(), tids.begin(), tids.end());
         if (s_->trial) s_->record_trial_hidden(); else if (!prefix) s_->accept_hidden();
         if(s_->trial && s_->options.prefix_commit && !journal_.empty())journal_.back().next=s_->next_token;
+        stage_activity_.sample(*s_->tier);
     }
 
     Bytes draft_request(int bonus) override {
@@ -288,6 +290,7 @@ private:
     std::vector<std::string> args_;
     MoeGeometry g_;
     std::unique_ptr<cluster::Stage> s_;
+    illama::moe::StageActivity stage_activity_;
     std::unique_ptr<illama::GgufModel> embedding_source_;
     std::unique_ptr<ClusterTransfers> transfers_;
     std::vector<int64_t> produce_, after_;   // later stages read these: this stage's own layers / earlier ones it forwards

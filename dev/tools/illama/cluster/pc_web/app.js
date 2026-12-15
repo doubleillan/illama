@@ -1469,7 +1469,7 @@ function startExpertLiveLoop(){
  expertLive.timer=setInterval(()=>{
   if(!isExpertLiveActive()||residencyPaused)return;
   pollExpertActivity(false);
- },650);
+ },400);
 }
 
 function expertLiveFallbackLayers(pcOrList){

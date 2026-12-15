@@ -2182,11 +2182,87 @@ class Controller:
                 'n_experts': max((len(row.get('tier') or ()) for row in layers), default=0),
                 'layers': layers, 'sampled_at': time.time()}
 
-    def _stage_expert_activity(self, pid):
-        processes = tuple(getattr(getattr(self, 'stages', None), 'procs', ()))
+    @staticmethod
+    def _read_stage_activity(pid, row):
+        occurrence = str(row.get('id', ''))
+        if os.name != 'nt' or not pid or not re.fullmatch(r'[a-zA-Z0-9._-]{1,80}', occurrence):
+            return None
+        import ctypes
+        import struct
+        k32 = ctypes.windll.kernel32
+        k32.OpenFileMappingW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+        k32.OpenFileMappingW.restype = ctypes.c_void_p
+        k32.MapViewOfFile.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_size_t]
+        k32.MapViewOfFile.restype = ctypes.c_void_p
+        k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        read_only = 4
+        mapping = k32.OpenFileMappingW(read_only, 0, f'Local\\illama_stage_activity_{pid}_{occurrence}')
+        if not mapping:
+            return None
+        try:
+            view = k32.MapViewOfFile(mapping, read_only, 0, 0, 32)
+            if not view:
+                return None
+            try:
+                magic, version, writer, lo, nl, nx = struct.unpack_from('<4s5I', ctypes.string_at(view, 32))
+            finally:
+                k32.UnmapViewOfFile(view)
+            count = nl * nx
+            if (magic != b'ILAS' or version != 1 or writer != pid or
+                    lo != row.get('start') or lo + nl != row.get('end') or
+                    not 1 <= count <= 256 * 1024 or not 2 <= nx <= 16384):
+                return None
+            offset = (32 + count + 3) & ~3
+            size = offset + count * 4
+            view = k32.MapViewOfFile(mapping, read_only, 0, 0, size)
+            if not view:
+                return None
+            try:
+                for attempt in range(3):
+                    if attempt:
+                        time.sleep(0.001)
+                    sequence = ctypes.c_uint32.from_address(view + 24)
+                    before = sequence.value
+                    if before == 0 or before & 1:
+                        continue
+                    raw = ctypes.string_at(view, size)
+                    if sequence.value == before:
+                        break
+                else:
+                    return None
+            finally:
+                k32.UnmapViewOfFile(view)
+        finally:
+            k32.CloseHandle(mapping)
+        tiers = raw[32:32 + count]
+        freq = struct.unpack_from(f'<{count}I', raw, offset)
+        return [{'layer': lo + i // nx, 'tier': list(tiers[i:i + nx]), 'freq': list(freq[i:i + nx])}
+                for i in range(0, count, nx) if tiers[i] != 255]
+
+    def _stage_expert_activity(self, pid, backends=()):
+        stages = getattr(self, 'stages', None)
+        configured = tuple(getattr(stages, 'rows', {}).values())
+        processes = [(p, log, configured) for p, log in tuple(getattr(stages, 'procs', ()))]
+        for backend in backends:
+            proc = getattr(backend, 'proc', None)
+            if proc is not None and '--stage-local-config' in (getattr(backend, 'stage_args', None) or ()):
+                rows = getattr(getattr(backend, 'chain', None), 'rows', ())
+                processes.append((proc, getattr(backend, 'log', None), [r for r in rows if r.get('pc') == 'local']))
         samples = []
-        for process, log in processes:
+        for process, log, configured in processes:
             if process.poll() is not None or (pid is not None and process.pid != pid):
+                continue
+            fast = []
+            covered = set()
+            for row in configured:
+                activity = self._read_stage_activity(process.pid, row)
+                if activity is not None:
+                    fast.extend(activity)
+                    covered.update(range(row['start'], row['end']))
+            if fast:
+                samples.append({'source': 'stage-shared-memory', 'live': True, 'layers': fast})
+            if not log or (configured and all(set(range(r['start'], r['end'])) <= covered for r in configured)):
                 continue
             rows = {}
             try:
@@ -2203,7 +2279,7 @@ class Controller:
                     if row.get('kind') != 'layers' or row.get('layer', -1) < 0 or row.get('part') not in ('experts', 'expert_cache'):
                         continue
                     layer = row['layer']
-                    if layer in rows:
+                    if layer in rows or layer in covered:
                         continue
                     freq = row.get('recent_freq') or []
                     n_experts = max(len(freq), *(max(row.get(field) or [-1])+1
@@ -2252,7 +2328,7 @@ class Controller:
             return {'ok': True, 'live': False, 'source': 'fallback', 'pc': pc, 'layers': [], 'sampled_at': time.time()}
         llama_obj = getattr(self, 'llama', None)
         backends = [llama_obj, getattr(getattr(self, 'preset_head', None), 'backend', None)]
-        samples = self._stage_expert_activity(pid)
+        samples = self._stage_expert_activity(pid, backends)
         # 1) Check running native backend (pure-RAM named shared memory — zero disk writes).
         for b in backends:
             native = getattr(b, 'native', None)

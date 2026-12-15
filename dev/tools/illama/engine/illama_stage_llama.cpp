@@ -610,6 +610,7 @@ public:
                              expert_rank_.c_str(), ranked_from_file, ranked.size(), lo_, hi_);
             }
             require(moe_tier_->seed_from_ranked(ranked, err), "IllamaMoeTier seed failed: " + err);
+            stage_activity_.open(occurrence_, lo_, hi_, *moe_tier_);
             std::fprintf(stderr, "stage-llama: attached 3-tier IllamaMoeTier for %s layers [%d, %d) (slot_gib=%.2f, vram=%lld, arena=%lld, file=%lld)\n",
                          use_uniform_moe_tier_ ? "uniform-quant" : "mixed-quant",
                          lo_, hi_, slot_gib,
@@ -737,6 +738,7 @@ public:
         if (moe_tier_ && st.n <= illama::moe::IllamaMoeTier::kMaxMulti) {
             moe_tier_->rebalance_direct_decode("distributed");
         }
+        if (moe_tier_) stage_activity_.sample(*moe_tier_);
 #endif
         count_ += st.n; busy_tokens_ += st.n;
         history_.insert(history_.end(),st.tokens.begin(),st.tokens.end());
@@ -1097,6 +1099,9 @@ private:
     }
 #endif
     std::chrono::steady_clock::time_point last_memory_report_{};
+#ifdef ILLAMA_MOE_EXT
+    illama::moe::StageActivity stage_activity_;
+#endif
     bool expert_placement_=false;
     uint64_t cache_ram_floor_=uint64_t(2)<<30;
     std::string prefix_dir_;

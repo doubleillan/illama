@@ -622,6 +622,19 @@ private:
     std::unique_ptr<MoeMoeImpl> im_;
 };
 
+/// On Windows, publishes a stage's routing counters and tiers in shared memory.
+class StageActivity {
+public:
+    StageActivity();
+    ~StageActivity();
+    void open(const std::string & occurrence, int lo, int hi, const IllamaMoeTier & tier) noexcept;
+    void sample(const IllamaMoeTier & tier) noexcept;
+
+private:
+    struct Mapping;
+    std::unique_ptr<Mapping> mapping_;
+};
+
 /// One expert through the CPU pool, in native format: `out` (n_embd floats) from `x`, using the tier's own
 /// kernels.  Exposed because the gate needs the single-expert number as well as the weighted sum, and because it
 /// is the only part of the CPU path that is worth testing on its own.

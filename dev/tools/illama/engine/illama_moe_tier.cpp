@@ -8773,6 +8773,98 @@ std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking() const {
     return out;
 }
 
+struct StageActivity::Mapping {
+#ifdef _WIN32
+    struct Header {
+        char magic[4];
+        uint32_t version, pid, lo, layers, experts;
+        volatile LONG sequence;
+        uint32_t reserved;
+    };
+    static_assert(sizeof(Header) == 32);
+
+    ~Mapping() {
+        if (view) UnmapViewOfFile(view);
+        if (handle) CloseHandle(handle);
+    }
+
+    void publish(const IllamaMoeTier & tier, const std::vector<uint32_t> & freq) noexcept {
+        auto & h = *reinterpret_cast<Header *>(view);
+        InterlockedIncrement(&h.sequence);
+        for (uint32_t i = 0; i < h.layers; ++i) {
+            const auto layer = h.lo + i;
+            const bool routed = tier.geom().routed(layer);
+            for (uint32_t e = 0; e < h.experts; ++e) {
+                const auto pos = (size_t) i * h.experts + e;
+                const auto index = (size_t) layer * h.experts + e;
+                tiers[pos] = !routed ? 255 : tier.in_remote(layer, e) ? 3 : tier.resident(layer, e) ? 0 :
+                    tier.in_arena(layer, e) ? 1 : 2;
+                freqs[pos] = routed && index < freq.size() ? freq[index] : 0;
+            }
+        }
+        InterlockedIncrement(&h.sequence);
+    }
+
+    HANDLE handle = nullptr;
+    uint8_t * view = nullptr;
+    uint8_t * tiers = nullptr;
+    uint32_t * freqs = nullptr;
+    std::chrono::steady_clock::time_point last{};
+#endif
+};
+
+StageActivity::StageActivity() = default;
+StageActivity::~StageActivity() = default;
+
+void StageActivity::open(const std::string & occurrence, int lo, int hi, const IllamaMoeTier & tier) noexcept {
+#ifdef _WIN32
+    if (mapping_ || occurrence.empty() || occurrence.size() > 80 ||
+        occurrence.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._-") != std::string::npos) return;
+    const auto & geom = tier.geom();
+    if (lo < 0 || hi <= lo || hi > geom.n_layers || hi > 4096 ||
+        geom.n_experts < 2 || geom.n_experts > 16384) return;
+    const auto count = (size_t) (hi - lo) * (size_t) geom.n_experts;
+    if (count > 256 * 1024) return;
+    try {
+        const auto pid = GetCurrentProcessId();
+        const auto name = "Local\\illama_stage_activity_" + std::to_string(pid) + "_" + occurrence;
+        const auto freq_offset = (sizeof(Mapping::Header) + count + 3) & ~size_t(3);
+        const auto bytes = freq_offset + count * sizeof(uint32_t);
+        auto map = std::make_unique<Mapping>();
+        map->handle = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, (DWORD) bytes, name.c_str());
+        if (!map->handle || GetLastError() == ERROR_ALREADY_EXISTS) return;
+        map->view = static_cast<uint8_t *>(MapViewOfFile(map->handle, FILE_MAP_WRITE, 0, 0, bytes));
+        if (!map->view) return;
+        auto * header = reinterpret_cast<Mapping::Header *>(map->view);
+        *header = {{'I','L','A','S'}, 1, (uint32_t) pid, (uint32_t) lo, (uint32_t) (hi - lo), (uint32_t) geom.n_experts, 0, 0};
+        map->tiers = map->view + sizeof(Mapping::Header);
+        map->freqs = reinterpret_cast<uint32_t *>(map->view + freq_offset);
+        map->publish(tier, {});
+        mapping_ = std::move(map);
+    } catch (...) {
+        // Losing telemetry must not interrupt a stage load or inference.
+    }
+#else
+    (void) occurrence; (void) lo; (void) hi; (void) tier;
+#endif
+}
+
+void StageActivity::sample(const IllamaMoeTier & tier) noexcept {
+#ifdef _WIN32
+    if (!mapping_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - mapping_->last < std::chrono::milliseconds(400)) return;
+    mapping_->last = now;
+    try {
+        mapping_->publish(tier, tier.recent_frequency_all_nonblocking());
+    } catch (...) {
+        // The last complete sample is still usable.
+    }
+#else
+    (void) tier;
+#endif
+}
+
 std::vector<std::pair<int32_t, int32_t>> moe_read_ranked(const std::string& path, std::string& err) {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     std::vector<std::pair<int32_t, int32_t>> r;
