@@ -1446,6 +1446,14 @@ const EXPERT_TIER_PALETTE={
 };
 const EXPERT_TIER_SORT_ORDER={0:0,3:1,1:2,2:3};
 
+// Activity is the expert's share of routing events in its own layer.
+function expertLayerBrightness(freq,uniformFreq){
+ if(!(freq>0)||!(uniformFreq>0))return 0;
+ const r=freq/uniformFreq;
+ if(r<=4)return 0.35*Math.sqrt(r/4);
+ return Math.min(1,0.35+0.65*Math.log2(r/4)/3);
+}
+
 function isExpertLiveActive(){
  const panel=document.querySelector('[data-panel=resources]');
  return residencyFilter==='experts-live'&&panel&&!panel.hidden&&!document.hidden;
@@ -2147,11 +2155,6 @@ function drawExpertLiveCanvas(flashOnly=false){
   bctx.setTransform(dpr,0,0,dpr,0,0);
   bctx.clearRect(0,0,width,height);
 
-  let maxFreq=1;
-  for(const l of layers){
-   for(const f of (l.freq||[]))if(f>maxFreq)maxFreq=f;
-  }
-  const logMax=Math.log1p(maxFreq);
   const rowsMeta=[];
   bctx.font='600 10px ui-monospace,Consolas,monospace';
   bctx.textBaseline='middle';
@@ -2169,13 +2172,14 @@ function drawExpertLiveCanvas(flashOnly=false){
    bctx.textAlign='right';
    bctx.fillText(`L${l.layer}`,leftW-8,cy);
 
-   let vCount=0,vFreq=0,totFreq=0;
+   const totFreq=items.reduce((sum,it)=>sum+it.freq,0);
+   const uniformFreq=totFreq/nExp;
+   let vCount=0,vFreq=0;
    for(let i=0;i<items.length;i++){
     const it=items[i];
-    totFreq+=it.freq;
     if(it.tier===0){vCount++;vFreq+=it.freq;}
     const pal=EXPERT_TIER_PALETTE[it.tier]||EXPERT_TIER_PALETTE[2];
-    const level=logMax>0?Math.log1p(it.freq)/logMax:0;
+    const level=expertLayerBrightness(it.freq,uniformFreq);
     const x=stripX+i*cellW;
     const w=Math.max(1,cellW-gap);
     bctx.fillStyle=lerpColor(pal.low,pal.high,level);
@@ -2187,7 +2191,7 @@ function drawExpertLiveCanvas(flashOnly=false){
    bctx.textAlign='right';
    bctx.fillText(`${Math.round(pctVal)}%`,width-8,cy);
 
-   rowsMeta.push({layer:l.layer,y,barH,items,cellW});
+   rowsMeta.push({layer:l.layer,y,barH,items,cellW,totFreq});
   }
   expertLive.layout={mode:'strips',stripX,stripW,padTop,rowH,rowsMeta};
   expertLive.baseDirty=false;
@@ -2253,9 +2257,8 @@ function drawSingleLayerGrid(canvas,width,dpr,layerObj,flashOnly=false){
   bctx.setTransform(dpr,0,0,dpr,0,0);
   bctx.clearRect(0,0,width,height);
 
-  let maxFreq=1;
-  for(const it of items)if(it.freq>maxFreq)maxFreq=it.freq;
-  const logMax=Math.log1p(maxFreq);
+  const totFreq=items.reduce((sum,it)=>sum+it.freq,0);
+  const uniformFreq=n>0?totFreq/n:0;
 
   cells=[];
   for(let i=0;i<n;i++){
@@ -2263,22 +2266,21 @@ function drawSingleLayerGrid(canvas,width,dpr,layerObj,flashOnly=false){
    const r=Math.floor(i/cols),c=i%cols;
    const x=pad+c*(cellW+gap),y=pad+r*(cellH+gap);
    const pal=EXPERT_TIER_PALETTE[it.tier]||EXPERT_TIER_PALETTE[2];
-   const level=logMax>0?Math.log1p(it.freq)/logMax:0;
+   const level=expertLayerBrightness(it.freq,uniformFreq);
    bctx.fillStyle=lerpColor(pal.low,pal.high,level);
    bctx.fillRect(x,y,cellW,cellH);
-   cells.push({...it,x,y,w:cellW,h:cellH});
+   cells.push({...it,level,x,y,w:cellW,h:cellH});
   }
   if(cellW>=18&&cellH>=14){
    bctx.font='600 9.5px ui-monospace,Consolas,monospace';
    bctx.textAlign='center';
    bctx.textBaseline='middle';
    for(const c of cells){
-    const level=logMax>0?Math.log1p(c.freq)/logMax:0;
-    bctx.fillStyle=level>0.62?'rgba(10,14,20,0.88)':'rgba(233,238,245,0.78)';
+    bctx.fillStyle=c.level>0.62?'rgba(10,14,20,0.88)':'rgba(233,238,245,0.78)';
     bctx.fillText(expertLabel(c.expert),c.x+c.w/2,c.y+c.h/2+0.5);
    }
   }
-  expertLive.layout={mode:'grid',layer:layerObj.layer,cells};
+  expertLive.layout={mode:'grid',layer:layerObj.layer,cells,totFreq};
   expertLive.baseDirty=false;
  }
 
@@ -2568,11 +2570,11 @@ function hitTestExpertCanvas(e){
   if(mx<lay.stripX||mx>lay.stripX+lay.stripW)return {layerOnly:rm.layer,mx,my,rect};
   const cIdx=Math.min(rm.items.length-1,Math.max(0,Math.floor((mx-lay.stripX)/rm.cellW)));
   const item=rm.items[cIdx];
-  return item?{item,mx,my,rect}:null;
+  return item?{item,mx,my,rect,totFreq:rm.totFreq}:null;
  }
  if(lay.mode==='grid'){
   for(const c of lay.cells){
-   if(mx>=c.x&&mx<=c.x+c.w&&my>=c.y&&my<=c.y+c.h)return {item:c,mx,my,rect};
+   if(mx>=c.x&&mx<=c.x+c.w&&my>=c.y&&my<=c.y+c.h)return {item:c,mx,my,rect,totFreq:lay.totFreq};
   }
  }
  return null;
@@ -2595,6 +2597,8 @@ function onExpertStripHover(e){
  const nameSuffix=best.name?` (${best.name})`:'';
  tip.textContent=`레이어 ${best.layer} · ${expertLabel(best.expert)}${nameSuffix} · ${tierName} · 누적 ${best.freq.toLocaleString()}회${delta?` (+${delta})`:''}`;
  tip.hidden=false;
+ const share=hit.totFreq>0?((best.freq/hit.totFreq)*100).toFixed(3)+'%':'\u2014';
+ tip.textContent+=' / '+hit.totFreq.toLocaleString()+'\uD68C ('+share+')';
  const tx=Math.min(hit.rect.width-tip.offsetWidth-10,Math.max(8,hit.mx+12));
  const ty=hit.my>44?hit.my-tip.offsetHeight-10:hit.my+14;
  tip.style.left=tx+'px';
