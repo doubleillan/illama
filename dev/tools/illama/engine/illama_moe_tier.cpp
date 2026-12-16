@@ -60,6 +60,18 @@ namespace illama::moe {
 
 namespace {
 
+enum ExpertPolicy { ExpertAuto, ExpertFrequency, ExpertLru, ExpertFixed };
+constexpr size_t kExpertPolicyWindow = 32;
+
+ExpertPolicy read_expert_policy(int configured, const char * env) {
+    if (configured >= ExpertAuto && configured <= ExpertFixed) return (ExpertPolicy) configured;
+    const char * value = std::getenv(env);
+    if (value && std::strcmp(value, "frequency") == 0) return ExpertFrequency;
+    if (value && std::strcmp(value, "lru") == 0) return ExpertLru;
+    if (value && std::strcmp(value, "fixed") == 0) return ExpertFixed;
+    return ExpertAuto;
+}
+
 constexpr int kMaxParts = 16;   ///< the grouped kernel's group/entry cap (covers top-k up to 16, e.g. Qwen3.8 top-10)
 constexpr int kMaxTok = IllamaMoeTier::kMaxMulti;   ///< tokens one run_multi call takes (a verify pass: 5-6 at depth 4)
 /// A pool job carries at most cpu::MAXT tokens (the CPU kernels' register tiles); an expert that more of a call's
@@ -790,6 +802,10 @@ struct MoeMoeImpl {
     std::vector<int64_t> vmiss;       ///< vram_lru: (layer, expert) -> the layer's call count at its last miss
     std::vector<std::array<int64_t, 16>> vmiss_hist; ///< vram_lru: recent miss call timestamps per (layer, expert)
     std::vector<uint8_t> vmiss_pos;   ///< vram_lru: ring write cursor per (layer, expert)
+    ExpertPolicy vram_policy = ExpertAuto, ram_policy = ExpertAuto;
+    // Only explicit frequency needs host-side history; the live activity counter is cumulative.
+    std::vector<std::deque<std::vector<int32_t>>> policy_batches;
+    std::vector<uint32_t> policy_freq;
     std::vector<uint32_t> recent_freq;///< recent routing call frequency per (layer, expert)
     std::vector<int64_t> lcalls;      ///< vram_lru: run() calls per layer (= decode tokens)
     FILE* trace = nullptr;            ///< trace_open: the session-13 routing trace (measurement only)
@@ -1955,6 +1971,12 @@ bool IllamaMoeTier::init(const MoeMoeGeom& geom, MoeBlobSource* blobs, const Moe
     close();
     im_->g = geom;
     im_->cfg = cfg;
+    im_->policy_batches.clear();
+    im_->policy_freq.clear();
+    im_->vram_policy = read_expert_policy(cfg.expert_vram_policy, "ILLAMA_EXPERT_VRAM_POLICY");
+    im_->ram_policy = read_expert_policy(cfg.expert_ram_policy, "ILLAMA_EXPERT_RAM_POLICY");
+    if (im_->vram_policy != ExpertAuto) im_->cfg.vram_lru = im_->vram_policy != ExpertFixed;
+    if (im_->ram_policy != ExpertAuto) im_->cfg.arena_adapt = im_->ram_policy != ExpertFixed;
     if (const char* v = std::getenv("ILLAMA_LRU_WIN"); v && *v) im_->cfg.lru_win = std::max(1, std::min(4096, std::atoi(v)));
     if (const char* v = std::getenv("ILLAMA_LRU_MIN_MISS"); v && *v) im_->cfg.lru_min_miss = std::max(1, std::min(16, std::atoi(v)));
     if (const char* v = std::getenv("ILLAMA_LRU_CPU_FIRST"); v && *v) im_->cfg.lru_cpu_first = (std::atoi(v) != 0);
@@ -2528,6 +2550,13 @@ static void sync_vram_direct_table(MoeMoeImpl& im, int64_t changed_layer = -1) {
     if (!gp.d_recent_freq) {
         if (cudaMalloc((void**) &gp.d_recent_freq, total * sizeof(uint32_t)) == cudaSuccess) {
             cudaMemset(gp.d_recent_freq, 0, total * sizeof(uint32_t));
+            // Allocate once during setup. A viewer must never allocate pinned pages
+            // or synchronize streams in the middle of a decode.
+            if (cudaStreamCreateWithFlags(&gp.s_telemetry, cudaStreamNonBlocking) == cudaSuccess &&
+                cudaEventCreateWithFlags(&gp.ev_telemetry, cudaEventDisableTiming) == cudaSuccess &&
+                cudaHostAlloc((void**) &gp.h_recent_freq, total * sizeof(uint32_t), cudaHostAllocDefault) == cudaSuccess) {
+                gp.h_recent_freq_cap = total;
+            }
         } else {
             gp.d_recent_freq = nullptr;
         }
@@ -3362,9 +3391,54 @@ void arena_check_swap(MoeMoeImpl& im, int64_t layer, int32_t e, int32_t slot) {
     if (n_chk % 200 == 0) std::fprintf(stderr, "[arena-chk] %lld swaps checked, %lld bad\n", (long long) n_chk, (long long) n_bad);
 }
 
-/// arena_adapt: the layer's least-recently-used arena expert whose slot holds `need` bytes, not routed by this call
+// A bounded per-layer sliding window. Count actual routed entries, including verification.
+void count_policy_batch(MoeMoeImpl& im, int64_t layer, const int32_t* experts, size_t n) {
+    if (im.vram_policy != ExpertFrequency && im.ram_policy != ExpertFrequency) return;
+    if (im.policy_batches.empty()) {
+        im.policy_batches.resize((size_t) im.g.n_layers);
+        im.policy_freq.assign((size_t) (im.g.n_layers * im.g.n_experts), 0);
+    }
+    const int64_t nx = im.g.n_experts;
+    auto& window = im.policy_batches[(size_t) layer];
+    auto* freq = im.policy_freq.data() + (size_t) (layer * nx);
+    std::vector<int32_t> batch;
+    if (window.size() == kExpertPolicyWindow) {
+        batch = std::move(window.front());
+        window.pop_front();
+        for (int32_t e : batch) --freq[e];
+        batch.clear();
+    }
+    batch.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t e = experts[i];
+        if (e >= 0 && e < nx) { ++freq[e]; batch.push_back(e); }
+    }
+    window.push_back(std::move(batch));
+}
+
+uint32_t policy_frequency(const MoeMoeImpl& im, int64_t layer, int64_t expert) {
+    return im.policy_freq.empty() ? 0 : im.policy_freq[(size_t) (layer * im.g.n_experts + expert)];
+}
+
+bool colder(const MoeMoeImpl& im, ExpertPolicy policy, int64_t layer, int64_t expert,
+            int32_t current, int64_t last, int64_t current_last) {
+    if (current < 0) return true;
+    if (policy == ExpertFrequency) {
+        const auto a = policy_frequency(im, layer, expert), b = policy_frequency(im, layer, current);
+        if (a != b) return a < b;
+    }
+    return last < current_last;
+}
+
+bool should_promote(const MoeMoeImpl& im, ExpertPolicy policy, int64_t layer,
+                    int32_t incoming, int32_t victim) {
+    return policy != ExpertFrequency || victim < 0 ||
+           policy_frequency(im, layer, incoming) > policy_frequency(im, layer, victim);
+}
+
+/// arena_adapt: select an eligible RAM victim, not routed by this call
 /// (last_use < tick) and not in `taken` - or -1.
-int32_t arena_victim(MoeMoeImpl& im, int64_t layer, uint64_t need, const int32_t* taken, int ntaken) {
+int32_t arena_victim(MoeMoeImpl& im, int64_t layer, int32_t incoming, uint64_t need, const int32_t* taken, int ntaken) {
     Gpu& gp = *im.gpu;
     const int64_t NX = im.g.n_experts;
     int32_t victim = -1;
@@ -3378,9 +3452,11 @@ int32_t arena_victim(MoeMoeImpl& im, int64_t layer, uint64_t need, const int32_t
         bool t = false;
         for (int r = 0; r < ntaken && !t; ++r) t = taken[r] == (int32_t) v;
         if (t) continue;
-        if (u < best) { best = u; victim = (int32_t) v; }
+        if (colder(im, im.ram_policy, layer, v, victim, u, best)) {
+            best = u; victim = (int32_t) v;
+        }
     }
-    return victim;
+    return should_promote(im, im.ram_policy, layer, incoming, victim) ? victim : -1;
 }
 
 bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6, const float* x_host,
@@ -3393,6 +3469,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
     const int64_t K = im.g.top_k;
     const int64_t B = im.blob;                        // staging STRIDE (the largest blob)
     auto BLX = [&](int32_t e) { return im.bl[(size_t) im.g.cls(layer, e)]; };   // an expert's blob (the bytes a DMA moves)
+    count_policy_batch(im, layer, ids6, (size_t) K);
     const bool lru = im.cfg.vram_lru && gp.cache && !im.cfg.no_cache && !im.layer_slot_limits.contains(layer);
     ++im.run_seq;
     im.run_layer = layer;
@@ -3714,9 +3791,9 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
             if (im.g.cls(layer, e) != ci) continue;   // same class = same slot size
             const int64_t u = im.vlast[(size_t) (layer * NXL + e)];
             if (u >= im.tick) continue;   // used by this call (a hit) or already taken by it
-            if (u < best) { best = u; v = (int32_t) e; }
+            if (colder(im, im.vram_policy, layer, e, v, u, best)) { best = u; v = (int32_t) e; }
         }
-        return v;
+        return should_promote(im, im.vram_policy, layer, incoming, v) ? v : -1;
     };
     // admission filter: an expert promotes to VRAM only if it has >= lru_min_miss misses within lru_win tokens/calls
     const int64_t lru_win = std::max<int64_t>(1, (int64_t) im.cfg.lru_win);
@@ -3908,7 +3985,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
                 // The victim's SLOT must hold the incoming blob: arena slots are packed at each seeded expert's own blob
                 // size, and DS4's 9 format classes differ in size - without this a larger blob read into a smaller slot
                 // ran over into the next slot and corrupted that expert (garbage output under --arena-adapt).
-                const int32_t victim = arena_victim(im, layer, (uint64_t) BLX(ids6[cpu_keep[fi[q]]]), fvic.data(), (int) q);
+                const int32_t victim = arena_victim(im, layer, ids6[cpu_keep[fi[q]]], (uint64_t) BLX(ids6[cpu_keep[fi[q]]]), fvic.data(), (int) q);
                 if (victim < 0) continue;
                 fvic[q] = (int32_t) victim;
                 fdst[q] = gp.arena.slot_ptr(gp.arena.slot_of[(size_t) (layer * NX + victim)]);
@@ -4177,7 +4254,7 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
 
     mark(6);
     // ---- admission: a compulsory miss takes a free slot and is filled for the NEXT token ----
-    if (gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {   // mixed: the seed sized every slot to its expert
+    if (im.vram_policy != ExpertFixed && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {   // mixed: the seed sized every slot to its expert
         for (int i = 0; i < nc; ++i) {
             const int32_t e = ids6[cpu_i[i]];
             if (gp.cache->slot_of(layer, e) >= 0) continue;   // vram_lru already gave it a slot this call
@@ -4379,7 +4456,7 @@ bool gpu_run_n(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, const 
         }
 
     // ---- admission of the distinct misses (as gpu_run) ----
-    if (gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
+    if (im.vram_policy != ExpertFixed && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
         for (int u = 0; u < nu; ++u) {
             if (cls[u] == HIT) continue;
             const uint8_t* p = gp.arena.ptr(layer, ue[u]);
@@ -4443,6 +4520,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
 
     // ---- distinct experts, first-seen order (entries keep their routing index j = t*K + k) ----
     const int64_t NXF = im.g.n_experts;
+    count_policy_batch(im, layer, ids, (size_t) NE);
     if (im.recent_freq.empty() && NXF > 0) im.recent_freq.assign((size_t) (im.g.n_layers * NXF), 0);
     int32_t ue[kMaxEnt], ent_u[kMaxEnt];
     int priority[kMaxEnt] = {};
@@ -4558,7 +4636,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     uint8_t* fg_copy[kMaxFg] = {};
     int fread_b[kMaxFg], nfr = 0;
     for (int b = 0; b < nfg; ++b) {
-        fg_vic[b] = adapt ? arena_victim(im, layer, (uint64_t) BLX(ue[fg_u[b]]), fg_vic, b) : -1;
+        fg_vic[b] = adapt ? arena_victim(im, layer, ue[fg_u[b]], (uint64_t) BLX(ue[fg_u[b]]), fg_vic, b) : -1;
         uint8_t* vslot = fg_vic[b] >= 0
             ? gp.arena.slot_ptr(gp.arena.slot_of[(size_t) (layer * im.g.n_experts + fg_vic[b])])
             : nullptr;
@@ -4662,9 +4740,9 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             if (gp.cache->slot_of(layer, e) < 0 || im.g.cls(layer, e) != ci) continue;   // same class = same slot size
             const int64_t u = im.vlast[(size_t) (layer * NXL + e)];
             if (u >= im.tick) continue;   // routed by this pass, or already taken by it
-            if (u < best) { best = u; v = (int32_t) e; }
+            if (colder(im, im.vram_policy, layer, e, v, u, best)) { best = u; v = (int32_t) e; }
         }
-        return v;
+        return should_promote(im, im.vram_policy, layer, incoming, v) ? v : -1;
     };
     if (lru) {
         if (!im.cfg.arena_adapt) ++im.tick;
@@ -5004,7 +5082,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     // The next single-token replay uses the same device table after a swap.
     if (n_lru > 0 && !swapped && !im.g.per_expert()) sync_vram_direct_table(im, layer);
     // ---- admission of the distinct misses (the pre-LRU rule; uniform blob sizes only) ----
-    if (!lru && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
+    if (im.vram_policy != ExpertFixed && !lru && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
         for (int u = 0; u < nu; ++u) {
             if (cls[u] == HIT) continue;
             const uint8_t* p = gp.arena.ptr(layer, ue[u]);
@@ -6133,7 +6211,10 @@ bool IllamaMoeTier::can_cuda_graph(int64_t layer, int nt) const {
     // A verify batch can route several rows to the same expert. The hybrid path
     // groups these rows to avoid repeated weight reads across PCIe.
     // A single row can use mapped RAM directly.
-    return placement == 1 || (placement == 2 && (nt == 1 || !im_->cfg.hybrid_verify));
+    // Device-direct counters do not provide exact per-expert last-used timestamps.
+    // Explicit LRU on a mixed layer therefore uses the existing host-routed path.
+    return placement == 1 || (placement == 2 && im_->vram_policy != ExpertLru &&
+                              (nt == 1 || !im_->cfg.hybrid_verify));
 #else
     (void) layer; (void) nt;
     return false;
@@ -6242,7 +6323,9 @@ bool IllamaMoeTier::run_cuda_stream(int64_t layer, int nt, const float* dev_x, c
     // Outside graph capture, grouped verify only needs the routing IDs on the host.
     cudaStream_t cs = (cudaStream_t) stream;
     if (nt > 1 && nt <= kMaxMulti && K <= kMaxParts && !im_->remote && im_->pool &&
-        (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < gp.direct_layers.size() &&
+        (im_->g.per_expert() || ((im_->cfg.hybrid_verify || im_->vram_policy == ExpertLru ||
+                                  im_->vram_policy == ExpertFrequency || im_->ram_policy == ExpertFrequency ||
+                                  im_->ram_policy == ExpertLru) && (size_t) layer < gp.direct_layers.size() &&
                                 gp.direct_layers[(size_t) layer] != 1))) {
         // This fence also makes dev_x and dev_wts visible to the tier stream.
         // gpu_run_n_ex completes its weighted sum before returning to the caller.
@@ -6293,7 +6376,9 @@ bool IllamaMoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const f
     }
 #if defined(ILLAMA_MOE_CUDA)
     // Group both RAM and file misses for hybrid batches.
-    if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
+    if (im_->g.per_expert() || ((im_->cfg.hybrid_verify || im_->vram_policy == ExpertLru ||
+                                 im_->vram_policy == ExpertFrequency || im_->ram_policy == ExpertFrequency ||
+                                 im_->ram_policy == ExpertLru) && (size_t) layer < im_->gpu->direct_layers.size() &&
                                  im_->gpu->direct_layers[(size_t) layer] != 1)) {
         if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, out, nullptr)) return true;
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
@@ -6325,7 +6410,9 @@ bool IllamaMoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, 
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->cfg.cpu_only) {
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
-        if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
+        if (im_->g.per_expert() || ((im_->cfg.hybrid_verify || im_->vram_policy == ExpertLru ||
+                                 im_->vram_policy == ExpertFrequency || im_->ram_policy == ExpertFrequency ||
+                                 im_->ram_policy == ExpertLru) && (size_t) layer < im_->gpu->direct_layers.size() &&
                                      im_->gpu->direct_layers[(size_t) layer] != 1)) {
             if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, nullptr, out_dev)) return true;
             for (int t = 0; t < nt; ++t)   // per-expert fallback (a q2 class): per-token run_to_dev, NOT gpu_run_n
@@ -7442,7 +7529,10 @@ static void rebal_cancel(MoeMoeImpl& im) {
 
 void IllamaMoeTier::rebalance_begin_prompt() {
 #if defined(ILLAMA_MOE_CUDA)
-    if (!im_ || !im_->gpu || !im_->gpu->arena.base || im_->cfg.cpu_only || im_->cfg.ranked_residency) return;
+    // The old async rebalancer uses its own request-level decayed frequency. Keep
+    // it in Auto only; a selected RAM policy owns replacement for this boundary.
+    if (!im_ || !im_->gpu || !im_->gpu->arena.base || im_->cfg.cpu_only || im_->cfg.ranked_residency ||
+        im_->ram_policy != ExpertAuto) return;
     if (!im_->rebal) {   // on by default (s5: -10% small-turn prefill, e2e 21/21 10/10 3/3); ILLAMA_ARENA_REBAL=0 turns it off
         static const bool on = !(std::getenv("ILLAMA_ARENA_REBAL") && std::getenv("ILLAMA_ARENA_REBAL")[0] == '0');
         if (!on) return;
@@ -8713,17 +8803,22 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
 #endif
 }
 
+bool IllamaMoeTier::automatic_ram_replacement() const {
+    return im_->ram_policy != ExpertFixed;
+}
+
 void IllamaMoeTier::rebalance_direct_decode(const char* scope) {
 #if defined(ILLAMA_MOE_CUDA)
     MoeMoeImpl& im = *im_;
-    if (!im.inited || !im.gpu || !im.cfg.vram_lru || im.cfg.cpu_only || im.cfg.no_cache || im.remote) return;
+    if (!im.inited || !im.gpu || !im.cfg.vram_lru || im.cfg.cpu_only || im.cfg.no_cache || im.remote ||
+        im.vram_policy == ExpertLru) return;
     Gpu& gp = *im.gpu;
     if (!gp.cache || !gp.d_recent_freq || gp.direct_rebalance_passes < 0 ||
         std::find(gp.direct_layers.begin(), gp.direct_layers.end(), 2) == gp.direct_layers.end()) return;
 
     // Sample a recent window, not lifetime popularity. Keep PCIe copies and
     // synchronization out of the per-layer dispatch and CUDA Graph capture.
-    constexpr int decode_passes_per_window = 32;
+    constexpr int decode_passes_per_window = (int) kExpertPolicyWindow;
     constexpr int max_swaps_per_layer = 2;
     if (++gp.direct_rebalance_passes < decode_passes_per_window) return;
     gp.direct_rebalance_passes = 0;
@@ -8852,36 +8947,7 @@ bool IllamaMoeTier::lru_cpu_first() const {
     return im_->cfg.lru_cpu_first;
 }
 
-std::vector<uint32_t> IllamaMoeTier::recent_frequency(int64_t layer) const {
-    const int64_t NX = im_->g.n_experts;
-    if (layer < 0 || layer >= im_->g.n_layers || NX <= 0) return {};
-    const size_t base = (size_t) (layer * NX);
-    std::vector<uint32_t> out((size_t) NX, 0);
-    bool any = false;
-    if (!im_->recent_freq.empty() && base + (size_t) NX <= im_->recent_freq.size()) {
-        for (int64_t e = 0; e < NX; ++e) {
-            const uint32_t v = im_->recent_freq[base + (size_t) e];
-            out[(size_t) e] = v;
-            if (v) any = true;
-        }
-    }
-#if defined(ILLAMA_MOE_CUDA)
-    if (im_->gpu && im_->gpu->d_recent_freq) {
-        std::vector<uint32_t> dev((size_t) NX, 0);
-        if (cudaMemcpy(dev.data(), im_->gpu->d_recent_freq + base, (size_t) NX * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
-            for (int64_t e = 0; e < NX; ++e) {
-                if (dev[(size_t) e]) {
-                    out[(size_t) e] += dev[(size_t) e];
-                    any = true;
-                }
-            }
-        }
-    }
-#endif
-    return any ? out : std::vector<uint32_t>{};
-}
-
-std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking() const {
+std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking(bool request_copy) const {
     const int64_t NL = im_->g.n_layers;
     const int64_t NX = im_->g.n_experts;
     if (NL <= 0 || NX <= 0) return {};
@@ -8896,31 +8962,8 @@ std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking() const {
         auto& gp = *im_->gpu;
         static std::mutex telemetry_mu;
         std::lock_guard<std::mutex> lk(telemetry_mu);
-        if (im_->cfg.cuda_device >= 0) cudaSetDevice(im_->cfg.cuda_device);
-        if (!gp.s_telemetry) {
-            if (cudaStreamCreateWithFlags(&gp.s_telemetry, cudaStreamNonBlocking) != cudaSuccess) {
-                gp.s_telemetry = nullptr;
-            }
-        }
-        if (!gp.ev_telemetry) {
-            if (cudaEventCreateWithFlags(&gp.ev_telemetry, cudaEventDisableTiming) != cudaSuccess) {
-                gp.ev_telemetry = nullptr;
-            }
-        }
-        if (gp.s_telemetry && (!gp.h_recent_freq || gp.h_recent_freq_cap < total)) {
-            if (gp.telemetry_in_flight) {
-                cudaStreamSynchronize(gp.s_telemetry);
-                gp.telemetry_in_flight = false;
-            }
-            if (gp.h_recent_freq) { cudaFreeHost(gp.h_recent_freq); gp.h_recent_freq = nullptr; gp.h_recent_freq_cap = 0; }
-            if (cudaHostAlloc((void**) &gp.h_recent_freq, total * sizeof(uint32_t), cudaHostAllocDefault) == cudaSuccess) {
-                gp.h_recent_freq_cap = total;
-            } else {
-                gp.h_recent_freq = nullptr;
-                gp.h_recent_freq_cap = 0;
-            }
-        }
-        if (gp.s_telemetry && gp.ev_telemetry && gp.h_recent_freq) {
+        if (request_copy && gp.h_recent_freq_cap >= total &&
+            (im_->cfg.cuda_device < 0 || cudaSetDevice(im_->cfg.cuda_device) == cudaSuccess)) {
             if (gp.telemetry_in_flight && cudaEventQuery(gp.ev_telemetry) == cudaSuccess) {
                 gp.telemetry_in_flight = false;
                 gp.h_recent_last.assign(gp.h_recent_freq, gp.h_recent_freq + total);
@@ -8937,9 +8980,9 @@ std::vector<uint32_t> IllamaMoeTier::recent_frequency_all_nonblocking() const {
                     }
                 }
             }
-            if (gp.h_recent_last.size() >= total) {
-                for (size_t i = 0; i < total; ++i) out[i] += gp.h_recent_last[i];
-            }
+        }
+        if (gp.h_recent_last.size() >= total) {
+            for (size_t i = 0; i < total; ++i) out[i] += gp.h_recent_last[i];
         }
     }
 #endif
@@ -8952,7 +8995,7 @@ struct StageActivity::Mapping {
         char magic[4];
         uint32_t version, pid, lo, layers, experts;
         volatile LONG sequence;
-        uint32_t reserved;
+        volatile uint32_t viewer_tick;
     };
     static_assert(sizeof(Header) == 32);
 
@@ -9026,7 +9069,9 @@ void StageActivity::sample(const IllamaMoeTier & tier) noexcept {
 #ifdef _WIN32
     if (!mapping_) return;
     const auto now = std::chrono::steady_clock::now();
-    if (now - mapping_->last < std::chrono::milliseconds(400)) return;
+    const auto tick = reinterpret_cast<const Mapping::Header *>(mapping_->view)->viewer_tick;
+    if (!tick || uint32_t(GetTickCount() - tick) > 600) return;
+    if (now - mapping_->last < std::chrono::milliseconds(50)) return;
     mapping_->last = now;
     try {
         mapping_->publish(tier, tier.recent_frequency_all_nonblocking());

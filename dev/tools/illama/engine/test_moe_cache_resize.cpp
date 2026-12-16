@@ -1,6 +1,10 @@
 // Real CUDA cache resize: preserve hot slots, read only added slots, and free an empty RAM tail.
 #include "illama_moe_tier.hpp"
 #include "ggml.h"
+#if defined(_WIN32)
+#define NOMINMAX
+#include <windows.h>
+#endif
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -48,6 +52,32 @@ int main()try {
     std::vector<float> x(g.n_embd),original(g.n_embd),out(g.n_embd);for(int i=0;i<g.n_embd;++i)x[i]=(i%5-2)*0.1f;
     const int32_t id=0;const float weight=1;
     check(tier.run(0,&id,&weight,x.data(),original.data()),"initial GPU output");
+#if defined(_WIN32)
+    {
+        StageActivity activity;
+        activity.open("viewer_test",0,1,tier);
+        const auto name="Local\\illama_stage_activity_"+std::to_string(GetCurrentProcessId())+"_viewer_test";
+        HANDLE mapping=OpenFileMappingA(FILE_MAP_WRITE,FALSE,name.c_str());
+        check(mapping!=nullptr,"stage activity mapping");
+        auto* header=static_cast<volatile DWORD*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,32));
+        check(header!=nullptr,"stage header");
+        const DWORD sequence=header[6];
+        activity.sample(tier);
+        check(header[6]==sequence,"unobserved stage collected telemetry");
+        header[7]=GetTickCount();
+        activity.sample(tier);
+        check(header[6]==sequence+2,"viewer did not receive stage snapshot");
+        Sleep(65);
+        header[7]=GetTickCount()-1000;
+        activity.sample(tier);
+        check(header[6]==sequence+2,"expired viewer kept sampling");
+        header[7]=GetTickCount();
+        activity.sample(tier);
+        check(header[6]==sequence+4,"viewer did not resume");
+        UnmapViewOfFile(const_cast<DWORD*>(header));
+        CloseHandle(mapping);
+    }
+#endif
     auto file_count=[&] {
         int64_t expected=0;
         for(int e=0;e<g.n_experts;++e)if(!tier.resident(0,e)&&!tier.in_arena(0,e))++expected;

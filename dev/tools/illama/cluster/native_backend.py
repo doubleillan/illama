@@ -91,6 +91,8 @@ class NativeSession:
         env['ILLAMA_ACTIVITY_SHM']='1'
         env.update({str(k):str(v) for k,v in cfg.get('env',{}).items()})
         env=inference_policy.kernel_environment(options,env)
+        import preset_settings
+        preset_settings.expert_policy_environment(options,env)
         self.grammar_enabled = env.get('ILLAMA_NATIVE_JSON_GRAMMAR', '1') != '0'
         self.token_mask_version = 0
         self.grammar_vocab = None

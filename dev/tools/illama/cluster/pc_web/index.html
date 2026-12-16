@@ -19,7 +19,7 @@
 <div id="monitor-pcs" class="monitor"></div>
 </div>
 <div class="card" id="residency-card">
-<div class="head residency-head"><div class="residency-title-wrap"><h2>PC별 적재 현황</h2><span id="residency-time" class="hint"></span></div><div class="residency-actions"><button type="button" id="residency-save-preset" class="compact">현재 배치를 프리셋으로 저장</button><button type="button" id="residency-pause" class="secondary compact" aria-pressed="false">자동 갱신 일시정지</button><button type="button" id="residency-refresh" class="secondary compact">새로고침</button></div></div>
+<div class="head residency-head"><div class="residency-title-wrap"><h2>PC별 적재 현황</h2><span id="residency-time" class="hint"></span></div><div class="residency-actions"><button type="button" id="residency-save-preset" class="compact">현재 배치를 프리셋으로 저장</button><button type="button" id="residency-pause" class="secondary compact" aria-pressed="false" title="이 탭의 PC 적재 현황 및 전문가 자동 수집을 중지합니다. 수동 새로고침은 가능합니다.">모니터링 끄기</button><button type="button" id="residency-refresh" class="secondary compact">새로고침</button></div></div>
 <div class="residency-toolbar">
 <div class="residency-tabs" role="tablist" aria-label="적재 항목"><button type="button" role="tab" data-residency="all" aria-selected="true">전체</button><button type="button" role="tab" data-residency="layers" aria-selected="false">레이어</button><button type="button" role="tab" data-residency="mtp" aria-selected="false">MTP / draft</button><button type="button" role="tab" data-residency="mmproj" aria-selected="false">mmproj</button><button type="button" role="tab" data-residency="engram" aria-selected="false">Engram</button><button type="button" role="tab" data-residency="kv" aria-selected="false">KV cache</button><button type="button" role="tab" data-residency="experts-live" aria-selected="false">실시간 전문가</button><span class="residency-tab-sep" aria-hidden="true"></span><button type="button" id="residency-toggle-all" class="tab-action">상세 모두 펼치기</button></div>
 <input type="search" id="residency-layer-search" class="residency-search" placeholder="레이어 필터 (예: 0, 12, 10-20)" aria-label="레이어 번호 필터">
@@ -63,6 +63,14 @@
 </div>
 </div>
 </div>
+</div>
+<div id="preset-expert-policy-box" class="preset-box expert-policy-box" hidden role="group" aria-labelledby="preset-expert-policy-title">
+<div id="preset-expert-policy-title" class="preset-box-title">전문가 교체 기준</div>
+<div class="preset-box-row">
+<label><span>VRAM↔RAM</span><select id="preset-expert-vram-policy"></select></label>
+<label><span>RAM↔SSD</span><select id="preset-expert-ram-policy"></select></label>
+</div>
+<p class="hint">이 프리셋의 전체 실행 구간에 적용됩니다. 저장 후 모델을 다시 적재하면 반영됩니다.</p>
 </div>
 <div class="layer-layout">
 <div class="head layer-layout-head">

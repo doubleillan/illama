@@ -8908,6 +8908,8 @@ int main(int argc, char** argv) {
         if (!(std::getenv("ILLAMA_ACTIVITY_SHM") && std::getenv("ILLAMA_ACTIVITY_SHM")[0] == '0')) {
             activity_mmap.open(g.n_layers, g.n_expert);
             drive.d.activity_freq = activity_mmap.freq_ptr;
+            if (activity_mmap.base)
+                drive.d.activity_viewer_tick = reinterpret_cast<const volatile uint32_t*>(activity_mmap.base + 28);
         }
         auto sync_activity_tiers = [&]() noexcept {
             if (!activity_mmap.tier_ptr) return;

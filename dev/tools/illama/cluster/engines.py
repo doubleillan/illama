@@ -691,6 +691,8 @@ class LlamaBackend:
             if self.stage_placement is not None:
                 import llama_stages
                 env = llama_stages.placement_environment(self.stage_placement, env)
+            import preset_settings
+            preset_settings.expert_policy_environment({**runtime_options,**(self.stage_placement or {}).get('execution_settings',{})},env)
             if policy['enabled'] and 'ILLAMA_MMQ_TUNE' not in env:
                 env['ILLAMA_MMQ_TUNE'] = '1' if policy['mmq_tune'] else '0'
             (self.data/'inference-plan.json').write_text(json.dumps({'model':model['id'], **policy},indent=2),encoding='utf-8')

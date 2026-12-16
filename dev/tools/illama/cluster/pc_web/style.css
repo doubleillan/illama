@@ -130,6 +130,9 @@ dialog{color:var(--text);background:var(--panel);border:1px solid var(--line2);b
 .preset-box-row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
 .preset-box-row label{margin:0;flex:1 1 200px}
 .preset-inline-actions{margin:0;flex:0 0 auto}
+.expert-policy-box{margin:12px 0}
+.expert-policy-box .hint{margin:0}
+.expert-policy-box select{width:100%}
 .layer-layout-head{align-items:flex-start;margin-bottom:10px}
 .layer-layout-head h3{font-size:16px;color:var(--text);margin:0 0 3px}
 .layout-pipeline{display:flex;flex-wrap:wrap;gap:8px;margin:10px 0;padding:10px;background:var(--field);border:1px solid var(--line);border-radius:10px}

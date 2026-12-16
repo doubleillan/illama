@@ -3602,7 +3602,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     if (k > (int64_t) d.jobs.size()) d.jobs.resize((size_t) k);
 
     d.src->begin_layer(d.layers, ids, k);
-    if (d.activity_freq != nullptr && d.n_expert > 0) {
+    if (d.activity_requested() && d.n_expert > 0) {
         const size_t base = (size_t) d.layers * (size_t) d.n_expert;
         for (int64_t i = 0; i < k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) ++d.activity_freq[base + (size_t) ids[i]];
@@ -3768,7 +3768,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
-    if (d.activity_freq != nullptr && d.n_expert > 0) {
+    if (d.activity_requested() && d.n_expert > 0) {
         const size_t base = (size_t) d.layers * (size_t) d.n_expert;
         for (int64_t i = 0; i < n_tok * k; ++i)
             if (ids[i] >= 0 && ids[i] < d.n_expert) ++d.activity_freq[base + (size_t) ids[i]];
@@ -5232,3 +5232,14 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
 }
 
 }  // namespace illama::core
+
+bool illama::core::ExpertDispatch::activity_requested() const noexcept {
+    if (!activity_freq) return false;
+#ifdef _WIN32
+    if (activity_viewer_tick) {
+        const auto tick = *activity_viewer_tick;
+        return tick && uint32_t(GetTickCount() - tick) <= 600;
+    }
+#endif
+    return true;
+}

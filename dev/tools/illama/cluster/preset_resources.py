@@ -116,4 +116,6 @@ def llama_row_args(row, head, path=None, moe_tier=None):
         import preset_settings
         values=preset_settings.checked_resource(row['execution_settings'],'llama')
         if 'threads' in values:args+=['--threads',str(values['threads'])]
+        for key in preset_settings.EXPERT_POLICY_ENV:
+            if key in values and values[key]!='auto':args+=['--'+key,values[key]]
     return args

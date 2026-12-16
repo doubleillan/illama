@@ -334,6 +334,9 @@ struct MoeMoeConfig {
     /// Decode: a file-tier expert that `run` had to read replaces the least-recently-used arena expert of its layer
     /// (same blob size), so the experts a conversation uses stay in RAM after their first use.  Off = static arena.
     bool arena_adapt = false;
+    // -1 inherits launch environment. 0 auto, 1 recent frequency, 2 LRU, 3 fixed.
+    int expert_vram_policy = -1;
+    int expert_ram_policy = -1;
     /// Opt-in stage loading: bounded unbuffered source reads and physical-RAM reserve checks.
     bool resident_load = false;
     /// Prompt chunks (`run_chunk`): the streamed experts' products through llama.cpp's MMQ (int8 tensor cores; the
@@ -604,12 +607,12 @@ public:
     void set_lru_policy(int win, int min_miss, bool cpu_first = true);
     std::pair<int, int> lru_policy() const;
     bool lru_cpu_first() const;
-    std::vector<uint32_t> recent_frequency(int64_t layer) const;
     // Adapt CUDA direct-path residency between synchronized standalone decode passes.
     void rebalance_direct_decode(const char* scope = "standalone");
+    bool automatic_ram_replacement() const;
     /// Non-blocking snapshot of recent routing counts for all [n_layers * n_experts].
     /// Uses a dedicated cudaStreamNonBlocking copy stream so it never stalls the compute stream.
-    std::vector<uint32_t> recent_frequency_all_nonblocking() const;
+    std::vector<uint32_t> recent_frequency_all_nonblocking(bool request_copy = true) const;
     /// After that prompt: map the tail back and refill exactly the evicted experts into exactly their slots (from the
     /// RAM arena, else the file).  Returns the number refilled, or -1 with `err`.
     int64_t regrow_cache(std::string& err);

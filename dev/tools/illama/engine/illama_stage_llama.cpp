@@ -19,7 +19,9 @@
 #include "illama_routes.hpp"
 #include "illama_kv_wire.hpp"
 #include "illama_llama_prefix.hpp"
+#include "illama_expert_policy.hpp"
 #include <atomic>
+#include <thread>
 
 #include "gguf.h"
 #include "ggml-cpu.h"
@@ -140,7 +142,7 @@ static void emit_llama_tier_placement(
         const auto & geom = tier.geom();
         const int64_t lo_clamped = std::max<int64_t>(0, l_begin);
         const int64_t hi_clamped = std::min<int64_t>(geom.n_layers, l_end);
-        const auto frequencies = tier.recent_frequency_all_nonblocking();
+        const auto frequencies = tier.recent_frequency_all_nonblocking(false);
         int64_t filled_gpu_experts = 0;
         for (int64_t l = lo_clamped; l < hi_clamped; ++l) {
             if (!geom.routed(l)) continue;
@@ -284,6 +286,96 @@ std::mutex g_deferred_stage_mu;
 std::vector<Llama *> g_deferred_stages;
 void finish_deferred_stages();
 
+
+#ifdef ILLAMA_MOE_EXT
+// Only the embedded sampler preloads. This is ordinary, bounded host RAM,
+// without allocating VRAM or touching the final expert ranking / slot policy.
+class StartupExpertReads final : public illama::moe::MoeBlobSource {
+    using Id = std::pair<int32_t, int32_t>;
+    std::unique_ptr<illama::moe::MoeBlobSource> source_;
+    mutable std::mutex mutex_;
+    mutable std::map<Id, std::vector<uint8_t>> ready_;
+    mutable size_t hits_ = 0;
+    std::atomic<bool> use_ready_{false};
+    std::jthread reader_;
+public:
+    explicit StartupExpertReads(std::unique_ptr<illama::moe::MoeBlobSource> & source)
+        : source_(std::move(source)) {}
+    void start(const std::vector<Id> & order, size_t limit, uint64_t ram_floor) {
+        std::vector<Id> jobs;
+        for (const auto & id : order) {
+            const size_t bytes = source_->expert_bytes(id.first, id.second);
+            if (bytes == 0 || bytes > limit) break;
+            limit -= bytes;
+            jobs.push_back(id);
+        }
+        if (jobs.empty()) return;
+        reader_ = std::jthread([this, jobs = std::move(jobs), ram_floor](std::stop_token stop) {
+            size_t bytes_read = 0;
+            try {
+                for (const auto & id : jobs) {
+                    const auto bytes = source_->expert_bytes(id.first, id.second);
+                    const auto free = moe_sys::mem_available_bytes();
+                    if (stop.stop_requested() || free <= ram_floor || free - ram_floor < bytes) break;
+                    std::vector<uint8_t> blob(bytes);
+                    source_->read(id.first, id.second, blob.data());
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    ready_.emplace(id, std::move(blob));
+                    bytes_read += bytes;
+                }
+            } catch (const std::exception & e) {
+                // Optional optimization. Unread entries still use the regular source.
+                std::fprintf(stderr, "stage-llama: startup expert read-ahead stopped: %s\n", e.what());
+            }
+            std::fprintf(stderr, "stage-llama: startup expert read-ahead staged %.1f MiB\n", double(bytes_read) / (1 << 20));
+        });
+    }
+    void finish_reading() {
+        if (reader_.joinable()) {
+            reader_.request_stop();
+            reader_.join();
+        }
+        use_ready_.store(!ready_.empty(), std::memory_order_release);
+    }
+    void release() {
+        use_ready_.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!ready_.empty() || hits_) {
+            std::fprintf(stderr, "stage-llama: startup expert read-ahead reused %zu experts\n", hits_);
+        }
+        ready_.clear();
+    }
+
+    const char * kind() const override { return source_->kind(); }
+    bool open(std::string & err) override { return source_->open(err); }
+    size_t blob_bytes() const override { return source_->blob_bytes(); }
+    size_t blob_bytes(int64_t l) const override { return source_->blob_bytes(l); }
+    size_t expert_bytes(int64_t l, int64_t e) const override { return source_->expert_bytes(l, e); }
+    void read(int64_t l, int64_t e, uint8_t * dst) const override { source_->read(l, e, dst); }
+    void read_for_move(int64_t l, int64_t e, uint8_t * dst) const override { source_->read_for_move(l, e, dst); }
+    void read_part(int64_t l, int64_t e, int p, int n, uint8_t * dst) const override { source_->read_part(l, e, p, n, dst); }
+    void read_staged(int64_t l, int64_t e, uint8_t * dst, uint8_t * scratch, size_t n) const override {
+        source_->read_staged(l, e, dst, scratch, n);
+    }
+    size_t read_staged_scratch() const override { return source_->read_staged_scratch(); }
+    void advise(int64_t l, int64_t e) const override { source_->advise(l, e); }
+    bool read_resident(int64_t l, int64_t e, uint8_t * dst, uint8_t * scratch, size_t n) const override {
+        if (use_ready_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = ready_.find({(int32_t) l, (int32_t) e});
+            if (it != ready_.end()) {
+                std::memcpy(dst, it->second.data(), it->second.size());
+                ++hits_;
+                return false; // staged data is not a new direct I/O read
+            }
+        }
+        return source_->read_resident(l, e, dst, scratch, n);
+    }
+};
+std::atomic<bool> g_startup_expert_reader_claimed{false};
+#endif
+
+
 class Llama final : public StageModel {
 public:
     Llama(const std::string & path, const std::vector<std::string> & args) : path_(path) {
@@ -321,6 +413,11 @@ public:
                     if (ggml_type_name((ggml_type) i) && v == ggml_type_name((ggml_type) i)) t = (ggml_type) i;
                 require(t != GGML_TYPE_COUNT, a + ": unknown type " + v);
                 (a == "--cache-type-k" ? type_k_ : type_v_) = t;
+            }
+            else if (a == "--expert-vram-policy" || a == "--expert-ram-policy") {
+                int & policy = a == "--expert-vram-policy" ? expert_vram_policy_ : expert_ram_policy_;
+                policy = illama::moe::expert_policy_value(value());
+                require(policy >= 0, a + ": expected auto, frequency, lru or fixed");
             }
             else if (a == "--flash-attn") {
                 const auto v = value();
@@ -362,6 +459,7 @@ public:
         mp.engram_dirs = engram_dirs_.empty()?nullptr:engram_dirs_.c_str();
 #ifdef ILLAMA_MOE_EXT
         use_uniform_moe_tier_ = false;
+        startup_reads_ = nullptr;
         moe_blobs_.reset();
         moe_tier_.reset();
         if (lo_ < hi_ && (expert_placement_ || slots_gib_ >= 0.0 || arena_gib_ >= 0.0 || !expert_rank_.empty()) &&
@@ -503,6 +601,9 @@ public:
                     g_deferred_stages.push_back(this);
                 }
             }
+#ifdef ILLAMA_MOE_EXT
+            start_expert_reads();
+#endif
             std::fprintf(stderr, "stage-llama: deferring expert VRAM seeding for layers [%d, %d) until server target/draft load completes\n", lo_, hi_);
             return;
         }
@@ -514,8 +615,12 @@ public:
         if (expert_cache_ready_.load(std::memory_order_relaxed)) return;
 #ifdef ILLAMA_MOE_EXT
         if (moe_blobs_ && !moe_tier_) {
+            if (startup_reads_) startup_reads_->finish_reading();
+            const auto seed_start = std::chrono::steady_clock::now();
             std::string err;
             illama::moe::MoeMoeConfig mcfg;
+            mcfg.expert_vram_policy = expert_vram_policy_;
+            mcfg.expert_ram_policy = expert_ram_policy_;
             mcfg.cpu_only    = (gpu_ == -1);
             mcfg.cuda_device = std::max(0, gpu_);
             mcfg.threads     = threads_ > 0 ? threads_ : 0;
@@ -583,37 +688,18 @@ public:
             mcfg.chunk_prefetch = true;
             moe_tier_ = std::make_unique<illama::moe::IllamaMoeTier>();
             require(moe_tier_->init(moe_geom_, moe_blobs_.get(), mcfg, err), "IllamaMoeTier init failed: " + err);
-            std::vector<std::pair<int32_t, int32_t>> ranked;
-            std::set<std::pair<int32_t, int32_t>> seen;
             size_t ranked_from_file = 0;
-            if (!expert_rank_.empty()) {
-                std::string rerr;
-                auto loaded = illama::moe::moe_read_ranked(expert_rank_, rerr);
-                if (rerr.empty()) {
-                    for (const auto & p : loaded) {
-                        if (p.first >= lo_ && p.first < hi_ && p.second >= 0 && p.second < moe_geom_.n_experts && moe_geom_.routed(p.first)) {
-                            if (seen.insert(p).second) ranked.push_back(p);
-                        }
-                    }
-                    ranked_from_file = ranked.size();
-                } else {
-                    std::fprintf(stderr, "stage-llama: ignoring --expert-rank %s: %s\n", expert_rank_.c_str(), rerr.c_str());
-                }
-            }
-            // Round-robin across layers (expert outer, layer inner) so unranked experts are distributed
-            // evenly across every layer in VRAM -> RAM -> SSD order instead of filling early layers first.
-            for (int64_t e = 0; e < moe_geom_.n_experts; ++e) {
-                for (int64_t l = std::max<int64_t>(0, lo_); l < std::min<int64_t>(moe_geom_.n_layers, hi_); ++l) {
-                    if (!moe_geom_.routed(l)) continue;
-                    std::pair<int32_t, int32_t> p{(int32_t) l, (int32_t) e};
-                    if (seen.insert(p).second) ranked.push_back(p);
-                }
-            }
+            auto ranked = ranked_experts(ranked_from_file, true);
             if (!expert_rank_.empty()) {
                 std::fprintf(stderr, "stage-llama: expert rank %s -> %zu/%zu experts ranked for layers [%d, %d)\n",
                              expert_rank_.c_str(), ranked_from_file, ranked.size(), lo_, hi_);
             }
             require(moe_tier_->seed_from_ranked(ranked, err), "IllamaMoeTier seed failed: " + err);
+            if (startup_reads_) startup_reads_->release();
+            if (g_embedded_stage.load(std::memory_order_acquire)) {
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - seed_start).count();
+                std::fprintf(stderr, "stage-llama: embedded expert placement took %.0f ms\n", ms);
+            }
             stage_activity_.open(occurrence_, lo_, hi_, *moe_tier_);
             std::fprintf(stderr, "stage-llama: attached 3-tier IllamaMoeTier for %s layers [%d, %d) (slot_gib=%.2f, vram=%lld, arena=%lld, file=%lld)\n",
                          use_uniform_moe_tier_ ? "uniform-quant" : "mixed-quant",
@@ -937,11 +1023,71 @@ public:
 
 private:
     std::string path_, model_id_, dump_path_, engram_file_, engram_dirs_, expert_rank_;
+    int expert_vram_policy_ = -1, expert_ram_policy_ = -1;
     double arena_gib_ = -1.0, slots_gib_ = -1.0, pcie_frac_ = -1.0;
 #ifdef ILLAMA_MOE_EXT
     bool use_uniform_moe_tier_ = false;
     illama::moe::MoeMoeGeom moe_geom_;
     std::unique_ptr<illama::moe::MoeBlobSource> moe_blobs_;
+    StartupExpertReads * startup_reads_ = nullptr;
+
+    std::vector<std::pair<int32_t, int32_t>> ranked_experts(size_t & ranked_from_file, bool verbose) const {
+        std::vector<std::pair<int32_t, int32_t>> ranked;
+        std::set<std::pair<int32_t, int32_t>> seen;
+        if (!expert_rank_.empty()) {
+            std::string rerr;
+            auto loaded = illama::moe::moe_read_ranked(expert_rank_, rerr);
+            if (rerr.empty()) {
+                for (const auto & p : loaded) {
+                    if (p.first >= lo_ && p.first < hi_ && p.second >= 0 && p.second < moe_geom_.n_experts && moe_geom_.routed(p.first)) {
+                        if (seen.insert(p).second) ranked.push_back(p);
+                    }
+                }
+                ranked_from_file = ranked.size();
+            } else if (verbose) {
+                std::fprintf(stderr, "stage-llama: ignoring --expert-rank %s: %s\n", expert_rank_.c_str(), rerr.c_str());
+            }
+        }
+        // Round-robin across layers (expert outer, layer inner) so unranked experts are distributed
+        // evenly across every layer in VRAM -> RAM -> SSD order instead of filling early layers first.
+        for (int64_t e = 0; e < moe_geom_.n_experts; ++e) {
+            for (int64_t l = std::max<int64_t>(0, lo_); l < std::min<int64_t>(moe_geom_.n_layers, hi_); ++l) {
+                if (!moe_geom_.routed(l)) continue;
+                std::pair<int32_t, int32_t> p{(int32_t) l, (int32_t) e};
+                if (seen.insert(p).second) ranked.push_back(p);
+            }
+        }
+        return ranked;
+    }
+
+    void start_expert_reads() {
+        // Limit the first rollout to the uniform-quant reader used by Flash Next.
+        if (!moe_blobs_ || !use_uniform_moe_tier_ || gpu_ < 0 || startup_reads_) return;
+        long mib = 1024;
+        if (const char * cfg = std::getenv("ILLAMA_EMBEDDED_PREFETCH_MIB")) {
+            char * end = nullptr;
+            const long value = std::strtol(cfg, &end, 10);
+            if (end != cfg && *end == '\0') mib = std::clamp(value, 0L, 2048L);
+        }
+        if (mib == 0) return;
+        const uint64_t floor = std::max<uint64_t>(3ull << 30, cache_ram_floor_) + (12ull << 30);
+        const auto free = moe_sys::mem_available_bytes();
+        const auto budget = uint64_t(mib) << 20;
+        if (free <= floor || free - floor < budget) return;
+        if (g_startup_expert_reader_claimed.exchange(true)) return;
+        try {
+            size_t from_file = 0;
+            auto order = ranked_experts(from_file, false);
+            if (order.empty()) return;
+            auto reader = std::make_unique<StartupExpertReads>(moe_blobs_);
+            startup_reads_ = reader.get();
+            moe_blobs_ = std::move(reader);
+            startup_reads_->start(order, static_cast<size_t>(budget), floor);
+        } catch (const std::exception & e) {
+            std::fprintf(stderr, "stage-llama: cannot start expert read-ahead: %s\n", e.what());
+        }
+    }
+
     std::unique_ptr<illama::moe::IllamaMoeTier>  moe_tier_;
     std::atomic<bool> moe_failed_{false};
     std::mutex moe_error_mutex_;
@@ -950,7 +1096,7 @@ private:
     double ram_pin_ceiling_gib_ = -1.0;
 
     void maybe_grow_stage_ram(const char * why) {
-        if (!moe_tier_ || gpu_ == -1 || moe_tier_->file_tier() <= 0) return;
+        if (!moe_tier_ || !moe_tier_->automatic_ram_replacement() || gpu_ == -1 || moe_tier_->file_tier() <= 0) return;
         const double floor_gib = std::max(3.0, (double) cache_ram_floor_ / 1073741824.0);
         const double avail_gib = (double) ::moe_sys::mem_available_bytes() / 1073741824.0;
         const double spare = avail_gib - floor_gib;
@@ -1312,7 +1458,7 @@ public:
 
     MemoryCacheReply memory_cache(const MemoryCacheRequest & q) {
         if(broken_||!sock_)throw net::RequestError("stage chain is not ready for memory snapshots");
-        auto receive=[&](){auto f=sock_->receive();
+        auto receive=[&](){auto f=control_response();
             if(f.kind==net::Kind::Error){size_t at=0;const auto recoverable=net::get(f.data,at);const auto message=net::get_string(f.data,at);
                 if(recoverable)throw net::RequestError(message);throw std::runtime_error(message);}return f;};
         if(!cache_capable_) {
@@ -1355,20 +1501,21 @@ public:
             net::put(b, (uint64_t) n_experts);
             for (size_t i = 0; i < n_experts; ++i) net::put(b, (uint64_t) experts[i]);
             sock_->send(net::Kind::MoveExperts, std::move(b));
-            auto f = sock_->receive();
-            if (f.kind == net::Kind::Error) {
-                size_t at = 0;
-                (void) net::get(f.data, at);
-                set_err(net::get_string(f.data, at));
-                return false;
-            }
-            if (f.kind != net::Kind::Ready) {
-                set_err("스테이지 응답이 올바르지 않습니다.");
-                return false;
-            }
+            // Direct token rows and their upstream receipts use distinct sockets.
+            // A receipt from the previous decode may still precede the move reply.
+            ready(/* allow_request_error = */ true);
             return true;
+        } catch (const net::RequestError & e) {
+            set_err(e.what());
+            return false;
         } catch (const std::exception & e) {
             set_err(e.what());
+            // An invalid control frame / transport failure loses stream alignment.
+            // Never let the next decode consume a stale control response.
+            broken_ = true;
+            sock_.reset();
+            return_.reset();
+            kv_return_.reset();
             return false;
         }
     }
@@ -1581,13 +1728,30 @@ private:
             std::fprintf(stderr,"stage-prev: direct result return through %s\n",route_hub_.c_str());
         }
     }
-    void ready() {
-        for(;;) {
-            const net::Frame f = sock_->receive();
-            if(return_ && f.kind==net::Kind::Result) {receipt(f);continue;}
-            require(f.kind == net::Kind::Ready && f.data.empty(), "expected Ready from the remote stages");
-            require(receipts_.empty(),"Ready preceded an unfinished direct-return step");return;
+    net::Frame control_response() {
+        for (;;) {
+            auto f = sock_->receive();
+            // Token receipts precede control replies on this socket. Some control
+            // operations (including memory snapshots) also reply with Result.
+            if (return_ && !receipts_.empty() && f.kind == net::Kind::Result) {
+                receipt(f);
+                continue;
+            }
+            require(receipts_.empty(), "control reply preceded an unfinished direct-return step");
+            return f;
         }
+    }
+    void ready(bool allow_request_error = false) {
+        const auto f = control_response();
+        if(allow_request_error && f.kind==net::Kind::Error) {
+            size_t at=0;
+            const auto recoverable=net::get(f.data,at);
+            const auto message=net::get_string(f.data,at);
+            net::end(f.data,at);
+            if(recoverable) throw net::RequestError(message);
+            throw std::runtime_error(message);
+        }
+        require(f.kind == net::Kind::Ready && f.data.empty(), "expected Ready from the remote stages");
     }
 };
 

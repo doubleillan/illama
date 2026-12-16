@@ -5,16 +5,30 @@ RESOURCE_BOUNDS={'threads':(1,1024),'arena-gib':(0,1e6),'ram-margin-gib':(.1,256
  'slots-gib':(-1,1e6),'vram-margin-gib':(.1,256),'engram-cache-mib':(0,2147483647),
  'pcie-frac':(0,1),'tier-batch-pcie':(0,1)}
 RESOURCE_BOOLS=('ram-dynamic','vram-dynamic','vram-phase')
+EXPERT_POLICIES=('auto','frequency','lru','fixed')
+EXPERT_POLICY_ENV={'expert-vram-policy':'ILLAMA_EXPERT_VRAM_POLICY',
+                   'expert-ram-policy':'ILLAMA_EXPERT_RAM_POLICY'}
+
+def checked_expert_policy(key,value):
+    if value not in EXPERT_POLICIES:raise ValueError(key+' must be auto, frequency, lru or fixed')
+    return value
+
+def expert_policy_environment(settings,env):
+    for key,name in EXPERT_POLICY_ENV.items():
+        if key in settings:env[name]=checked_expert_policy(key,settings[key])
+    return env
 
 def checked_resource(values,kind):
     if not isinstance(values,dict):raise ValueError('구간 설정은 객체여야 합니다.')
-    allowed=set(RESOURCE_BOUNDS)|set(RESOURCE_BOOLS) if kind=='moe' else {'threads','ram-margin-gib','ram-margin'}
+    allowed=(set(RESOURCE_BOUNDS)|set(RESOURCE_BOOLS) if kind=='moe' else {'threads','ram-margin-gib','ram-margin'}) | set(EXPERT_POLICY_ENV)
     if 'ram-margin' in values:
         if type(values['ram-margin']) is not bool:raise ValueError('ram-margin는 켜기/끄기여야 합니다.')
     if set(values)-allowed:raise ValueError('이 엔진의 PC 설정에서 지원하지 않는 항목: '+', '.join(sorted(set(values)-allowed)))
     out={}
     for key,v in values.items():
-        if key in RESOURCE_BOOLS or key=='ram-margin':
+        if key in EXPERT_POLICY_ENV:
+            v=checked_expert_policy(key,v)
+        elif key in RESOURCE_BOOLS or key=='ram-margin':
             if type(v) is not bool:raise ValueError(key+'는 켜기/끄기여야 합니다.')
         else:
             lo,hi=RESOURCE_BOUNDS[key]
@@ -74,6 +88,8 @@ def apply(rows,settings,kind,pc_defaults=None):
     for i,row in enumerate(out):
         value={**(pc_defaults or {}).get(row['pc'],{}),
                **scoped.get('pc-settings',{}).get(row['pc'],{}),
+               **{k:settings[k] for k in EXPERT_POLICY_ENV if k in settings},
+               **checked_resource(row.get('execution_settings',{}),kind),
                **scoped.get('stage-settings',{}).get(str(i),{})}
         if value:row['execution_settings']=value
         if scoped.get('stage-settings',{}).get(str(i)):row['stage_overrides']=sorted(scoped['stage-settings'][str(i)])

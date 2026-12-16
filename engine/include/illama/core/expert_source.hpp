@@ -474,6 +474,8 @@ struct ExpertDispatch {
     std::vector<float> usage;
     /// Optional monotonic routing counter [n_layers * n_expert] backed by mmap telemetry (null = off).
     uint32_t* activity_freq = nullptr;
+    const volatile uint32_t* activity_viewer_tick = nullptr;
+    bool activity_requested() const noexcept;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).

@@ -10,6 +10,7 @@ import engines
 import llama_stages
 import model_references
 import preset_modules
+import preset_settings
 
 
 def endpoint(value, with_id):
@@ -43,6 +44,8 @@ def safe_settings(settings):
         elif key in ('kv-cache','kv-cache-v') and value in engines.KV_TYPES:result[key]=value
         elif key=='moe-tier' and value in ('moe','dense','auto','tier','vram'):
             result[key]={'vram':'dense','tier':'moe'}.get(value,value)
+        elif key in preset_settings.EXPERT_POLICY_ENV:
+            result[key]=preset_settings.checked_expert_policy(key,value)
     return result
 
 
@@ -183,6 +186,8 @@ class RemoteHead:
         from pc_connect import ensure_remote_worker
         ensure_remote_worker(self.node)
         peer=remote(self.node,'profile',{},timeout=30,detail=True)
+        if any(v!='auto' for row in self.chain.rows for k,v in row.get('execution_settings',{}).items() if k in preset_settings.EXPERT_POLICY_ENV) and peer.get('capabilities',{}).get('expert_eviction_policies')!=1:
+            raise RuntimeError('샘플러 PC의 전문가 교체 정책 지원을 업데이트하십시오.')
         if peer.get('capabilities',{}).get('preset_row_modules')!=1:
             raise RuntimeError(f"{self.node['name']} 작업기에 구간별 모듈 업데이트가 필요합니다.")
         chain=self.chain

@@ -1,4 +1,5 @@
 #pragma once
+#include "illama_expert_policy.hpp"
 // The DeepSeek V4.1 stage shared by the two-host cluster (moe_cluster.cpp: front/back/solo/reference roles) and the
 // common layer-split runner (illama_stage_moe.cpp: role "stage", any contiguous layer range of an N-stage chain).
 
@@ -60,6 +61,7 @@ struct Options {
     double arena = 48, slots = -1, margin = 4, ram_margin = 2;
     // share of the RAM-arena misses the GPU computes over PCIe (the rest: the CPU pool); < 0 = the tier's default
     double pcie_frac = -1, tier_batch_pcie = -1;
+    int expert_vram_policy = -1, expert_ram_policy = -1;
     size_t local_share=1;
     bool batch_auto = false;
     bool cpu = false, enc_skip = true, async_copy = false, vram_dynamic = true, ram_dynamic = true, vram_phase = true;
@@ -118,6 +120,11 @@ inline Options parse(int argc, char ** argv) {
         else if (k == "--slots-gib") a.slots = std::stod(value());
         else if (k == "--vram-margin-gib") a.margin = std::stod(value());
         else if (k == "--ram-margin-gib") a.ram_margin = std::stod(value());
+        else if (k == "--expert-vram-policy" || k == "--expert-ram-policy") {
+            int & policy = k == "--expert-vram-policy" ? a.expert_vram_policy : a.expert_ram_policy;
+            policy = expert_policy_value(value());
+            require(policy >= 0, k + ": expected auto, frequency, lru or fixed");
+        }
         else if (k == "--pcie-frac") a.pcie_frac = std::stod(value());
         else if (k == "--tier-batch-pcie") a.tier_batch_pcie = std::stod(value());
         else if (k == "--vram-dynamic") { const auto v = value(); require(v == "on" || v == "off", "--vram-dynamic: on or off"); a.vram_dynamic = v == "on"; }
@@ -294,6 +301,8 @@ struct Stage {
             draft=std::make_unique<MoeDSpark>();require(draft->init(cfg,err),err);
         }
         MoeMoeConfig mc;
+        mc.expert_vram_policy = a.expert_vram_policy;
+        mc.expert_ram_policy = a.expert_ram_policy;
         mc.cpu_only = a.cpu; mc.cuda_device = a.device; mc.threads = a.threads;
         if (a.pcie_frac >= 0) mc.pcie_frac = a.pcie_frac;
         if (a.tier_batch_pcie >= 0) mc.tier_batch_pcie = a.tier_batch_pcie;
@@ -409,6 +418,7 @@ struct Stage {
         placement_at=now;
         try {
             auto rows=dense->placement_rows();const auto & geom=tier->geom();
+            const auto frequencies=tier->recent_frequency_all_nonblocking(false);
             int64_t filled_gpu_experts = 0;
             for(int64_t l=lo;l<hi;++l) {
                 if(!geom.routed(l))continue;
@@ -424,7 +434,9 @@ struct Stage {
                     if(!gpu&&!ram){row.file+=bytes;row.file_experts.push_back((int)e);}
                 }
                 filled_gpu_experts += row.gpu;
-                row.recent_freq=tier->recent_frequency(l);
+                const auto offset=(size_t)l*geom.n_experts;
+                if(offset+geom.n_experts<=frequencies.size())
+                    row.recent_freq.assign(frequencies.begin()+offset,frequencies.begin()+offset+geom.n_experts);
                 rows.push_back(row);
             }
             if (!options.cpu) {
@@ -919,7 +931,7 @@ struct Stage {
         }
         if (!use_layer_rotate) after_pass();
         after_ram();
-        report_placement();
+        // Load and placement changes report explicitly. Live counters stay in shared memory.
     }
     void start_trial(int n) {
         require(!trial && n>=1 && n<=options.batch,"invalid speculative snapshot");

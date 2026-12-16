@@ -262,8 +262,8 @@ def _host_process_info(inspect,gpus,gpus_shared):
 def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_processes,os_cache=None,full_os=True):
     cache=os_cache if isinstance(os_cache,dict) else None
     gpus={};gpus_shared={}
-    if not full_os and cache is not None and 'gpus' in cache:
-        gpus=cache['gpus'];gpus_shared=cache.get('gpus_shared',{})
+    if not full_os:
+        gpus=(cache or {}).get('gpus',{});gpus_shared=(cache or {}).get('gpus_shared',{})
     else:
         try:
             if gpu_reader is residency_os.gpu_processes:
@@ -298,7 +298,9 @@ def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_
         cached_entry=proc_cache.get(pid)
         use_cached=(not full_os and cached_entry is not None)
         try:
-            if use_cached:
+            if not full_os and not use_cached:
+                measured={}
+            elif use_cached:
                 measured=cached_entry['measured']
                 physical=cached_entry['physical']
             else:
@@ -340,8 +342,8 @@ def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_
         apply_reports(p,reports)
         placement_view.attach(p,log_text,reports,physical)
         if alive(desc['process']):processes.append(p)
-    if not full_os and cache is not None and 'host_proc' in cache:
-        host_proc=copy.deepcopy(cache['host_proc'])
+    if not full_os:
+        host_proc=copy.deepcopy((cache or {}).get('host_proc'))
     else:
         host_proc=_host_process_info(inspect,gpus,gpus_shared)
         if cache is not None:
@@ -349,12 +351,15 @@ def sample(rows,inspect=residency_os.process_memory,gpu_reader=residency_os.gpu_
     return {'schema':SCHEMA,'sampled_at':time.time(),'state':'ready','processes':processes,'host_process':host_proc}
 
 def _is_generating(app):
+    if getattr(getattr(app,'preset_head',None),'active_requests',0):return True
     for attr in ('front_state','back_state'):
         st=getattr(app,attr,None)
         if isinstance(st,dict) and st.get('phase')=='busy':
             return True
-    llama=getattr(app,'llama',None)
-    if llama is not None and getattr(llama,'busy',False):
+    for backend in (getattr(app,'llama',None),getattr(getattr(app,'preset_head',None),'backend',None)):
+        if getattr(backend,'busy',False):return True
+    # Remote stages have no reliable per-request busy signal in this manager.
+    if any(alive(proc) for proc,_ in getattr(getattr(app,'stages',None),'procs',())):
         return True
     return False
 
@@ -407,23 +412,9 @@ class Sampler:
         self.dirty=False
         self.pending_fast=False
         self.revision=0
-        self.wake=threading.Event()
         self.done=threading.Event();self.done.set()
-        self.closed=False
 
-    def start(self,app):
-        owner=weakref.ref(app)
-        def run():
-            while not self.closed:
-                self.wake.clear()
-                current=owner()
-                if current is None:
-                    break
-                self.collect(current)
-                del current
-                self.wake.wait(1)
-        threading.Thread(target=run,name='illama-residency-periodic',daemon=True).start()
-
+    # Only the requesting viewer or an explicit control operation drives collection.
     def collect(self,app,force=False):
         rows=descriptors(app);pids=tuple(x['pid'] for x in rows);now=time.monotonic()
         generating=_is_generating(app)
@@ -455,9 +446,7 @@ class Sampler:
             # Heavy OS probes (Windows PDH + QueryWorkingSetEx) ONLY run on initial load,
             # idle 60s refresh, or idle manual refresh — NEVER during active inference.
             full_os=(
-                self.value is None
-                or (not generating and (now-self.last_os>=self.SAMPLE_SECONDS))
-                or (force and not generating)
+                not generating and (not self.last_os or now-self.last_os>=self.SAMPLE_SECONDS or force)
             )
             due=(self.value is None or self.dirty or full_os)
             if not self.busy and due:
@@ -470,7 +459,6 @@ class Sampler:
                 def worker():
                     try:value=sample(rows,os_cache=os_cache,full_os=run_full_os)
                     except Exception as exc:value={'schema':SCHEMA,'sampled_at':time.time(),'state':'error','error':str(exc),'processes':[]}
-                    retrigger=False
                     with self.lock:
                         if self.revision==revision:
                             t=time.monotonic()
@@ -479,19 +467,15 @@ class Sampler:
                             if run_full_os:
                                 self.last_os=t
                         else:
-                            # An invalidation arrived while this sample was running; re-sample immediately.
+                            # A concurrent move invalidated this sample. Retry on demand.
                             self.dirty=True
-                        retrigger=self.dirty
                         self.busy=False
-                        if not retrigger:
-                            self.done.set()
-                    if retrigger:
-                        self.wake.set()
+                        self.done.set()
                 threading.Thread(target=worker,name='illama-residency-read-only',daemon=True).start()
 
     def snapshot(self,app,force=False,wait_timeout=2.0):
         with self.lock:
-            pending_dirty=self.dirty or force
+            pending_dirty=self.dirty or force or self.value is None
         self.collect(app,force=force)
         if pending_dirty and wait_timeout>0:
             # Wait briefly so manual moves/refresh see the fresh snapshot on the first poll.
@@ -511,15 +495,11 @@ class Sampler:
 def start(app):
     with _services_lock:
         if app not in _services:
-            service=_services[app]=Sampler()
-            service.start(app)
+            _services[app]=Sampler()
 
 def stop(app):
     with _services_lock:
-        service=_services.pop(app,None)
-    if service is not None:
-        service.closed=True
-        service.wake.set()
+        _services.pop(app,None)
 
 def invalidate(app):
     with _services_lock:
@@ -532,7 +512,6 @@ def invalidate(app):
             service.dirty=True
             service.revision+=1
             service.done.clear()
-        service.wake.set()
 
 def snapshot(app,force=False):
     try:

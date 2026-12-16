@@ -6,6 +6,7 @@ Only child engines created by this controller can be stopped through it.
 from standalone_layout import ROOT as INSTALL_ROOT
 import argparse
 from collections import deque
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import copy
 import hashlib
@@ -465,7 +466,8 @@ def ds_row_options(cfg, path, row, catalog=None):
         cfg=ds_draft(catalog,cfg,row)
         args+=['--speculation',cfg['speculation'],'--draft-sidecar',cfg['draft-sidecar']]
     for k,v in row.get('execution_settings',{}).items():
-        args+=['--'+k,('on' if v else 'off') if type(v) is bool else str(v)]
+        if k not in preset_settings.EXPERT_POLICY_ENV or v!='auto':
+            args+=['--'+k,('on' if v else 'off') if type(v) is bool else str(v)]
     if 'arena-gib' in row.get('stage_overrides',[]):args+=['--arena-per-stage']
     args += (['--device', str(row.get('gpu') or 0)] if row.get('memory', 'gpu') == 'gpu' else ['--cpu'])
     rank_cfg=expert_ranks.ds_config(dict(cfg, ranked=cfg.get('ranked') if str(Path(cfg['model']))==str(Path(path)) else None),row.get('expert_rank'),path,row.get('start'),row.get('end'))
@@ -515,6 +517,7 @@ class Native:
         self.history = []   # the tokens in the engine's KV after the last completed request (prompt + generated)
         log = data / ('native-' + role + '.log')
         env = dict(layout.engine_env(), ILLAMA_LOCAL_EXECUTION_LOOP='1', MOE_CLUSTER_KEY=key, ILLAMA_PROFILE_FLAG=str((data/'profile-bottlenecks.flag').resolve()))
+        preset_settings.expert_policy_environment(cfg,env)
         pmode = cfg.get('prefill-mode') if cfg.get('prefill-mode') in ('async-chunk', 'sync-chunk', 'layer-rotate') else ('sync-chunk' if cfg.get('prefill-async') is False else 'async-chunk')
         prefill_async = (pmode == 'async-chunk')
         env['ILLAMA_PREFILL_MODE'] = pmode
@@ -636,6 +639,18 @@ class Native:
         for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
             try: pipe.close()
             except OSError: pass
+
+
+@contextmanager
+def _active_sampler_request(head):
+    # Remote sampler streams bypass the local API's llama.busy flag.
+    with head.guard:
+        head.active_requests = getattr(head, 'active_requests', 0) + 1
+    try:
+        yield
+    finally:
+        with head.guard:
+            head.active_requests -= 1
 
 
 class Controller:
@@ -851,7 +866,7 @@ class Controller:
                          embedding_length=head.get('embedding_length'), bytes=size, structure=head.get('structure','unknown'), expert_count=head.get('expert_count'), engram_embedded=head.get('engram_embedded',False))
         return {'service': 'illama-worker', 'protocol': VERSION, 'name': self.saved['name'],
                 'models': models, 'rank_root':str(expert_ranks.folder()), 'rank_modules':expert_ranks.inventory(), 'mtp_modules': preset_modules.inventory(self.catalog), 'mmproj_modules': preset_modules.inventory(self.catalog,'mmproj'), 'presets':list(copy.deepcopy(self.saved.get('chimera_presets',{})).values()), 'active': self.active() or bool(self.llama.status()['model']), 'loaded_model': self.llama.status()['model'], 'memory': host_memory(),
-                'capabilities': {'attachment_direct_load':1,'expert_rank_modules':1,'character_memory_cache':2,'preset_row_modules':1,'local_execution_loop':1,'preset_resources':1,'profile_layout_transaction': True, 'target_layout': True, 'free_layer_order': True, 'chimera_presets': True, 'stage_transport_version': 2, 'model_references': 1, 'preset_settings':1, 'vision_embeddings':1, 'runtime_residency':1}}
+                'capabilities': {'attachment_direct_load':1,'expert_rank_modules':1,'character_memory_cache':2,'preset_row_modules':1,'local_execution_loop':1,'preset_resources':1,'profile_layout_transaction': True, 'target_layout': True, 'free_layer_order': True, 'chimera_presets': True, 'stage_transport_version': 2, 'model_references': 1, 'preset_settings':1, 'expert_eviction_policies':1, 'vision_embeddings':1, 'runtime_residency':1}}
 
     def vision_trace(self,phase,data=None):
         row={'time':time.time(),'phase':phase,**(data or {})}
@@ -1631,7 +1646,7 @@ class Controller:
                 if not isinstance(rows,list) or not 1<=len(rows)<=256:raise Problem('레이어 배치를 1~256개 입력하십시오.')
                 checked=[];known={p['id'] for p in pcs}
                 for r in rows:
-                    if not isinstance(r,dict) or not {'pc','start','end','memory','gpu'}<=set(r)<={'pc','start','end','memory','gpu','model','structure','expert_placement','engram','expert_rank','draft_model','projector'}:raise Problem('레이어 배치 형식이 올바르지 않습니다.')
+                    if not isinstance(r,dict) or not {'pc','start','end','memory','gpu'}<=set(r)<={'pc','start','end','memory','gpu','model','structure','expert_placement','engram','expert_rank','draft_model','projector','execution_settings'}:raise Problem('레이어 배치 형식이 올바르지 않습니다.')
                     own=r.get('model') or None   # this row's own model (a catalog id on its PC): files are mixed
                     if own is not None and (not isinstance(own,str) or len(own)>300):raise Problem('구간 모델 이름이 올바르지 않습니다.')
                     if not isinstance(r['pc'],str) or r['pc'] not in known:raise Problem('등록된 PC를 선택하십시오.')
@@ -1698,7 +1713,10 @@ class Controller:
             scoped=any(r.get('execution_settings') for r in payload.get('rows',[]))
             if scoped:
                 peer=remote(node(pc),'profile',{},timeout=30,detail=True)
-                if peer.get('capabilities',{}).get('preset_settings')!=1:raise Problem('해당 PC의 프리셋 설정 지원을 업데이트하십시오: '+pc)
+                caps=peer.get('capabilities',{})
+                if caps.get('preset_settings')!=1:raise Problem('해당 PC의 프리셋 설정 지원을 업데이트하십시오: '+pc)
+                if any(v!='auto' for r in payload['rows'] for k,v in r.get('execution_settings',{}).items() if k in preset_settings.EXPERT_POLICY_ENV) and caps.get('expert_eviction_policies')!=1:
+                    raise Problem('해당 PC의 전문가 교체 정책 지원을 업데이트하십시오: '+pc)
             resources=any(any(k in r for k in ('structure','expert_placement','engram','expert_rank')) for r in payload.get('rows',[]))
             if resources:
                 peer=remote(node(pc),'profile',{},timeout=30,detail=True)
@@ -2143,7 +2161,7 @@ class Controller:
         k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         FILE_MAP_READ = 0x0004
-        h_map = k32.OpenFileMappingW(FILE_MAP_READ, 0, f'Local\\illama_activity_{expected_pid}')
+        h_map = k32.OpenFileMappingW(FILE_MAP_READ | 2, 0, f'Local\\illama_activity_{expected_pid}')
         if not h_map:
             return None
         raw = None
@@ -2163,10 +2181,12 @@ class Controller:
             count = nl * nx
             freq_off = (32 + count + 3) & ~3
             total_bytes = freq_off + count * 4
-            ptr = k32.MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, total_bytes)
+            ptr = k32.MapViewOfFile(h_map, FILE_MAP_READ | 2, 0, 0, total_bytes)
             if not ptr:
                 return None
             try:
+                # Renew this PC's viewer lease only after validating the complete mapping.
+                ctypes.c_uint32.from_address(ptr + 28).value = k32.GetTickCount() & 0xffffffff
                 raw = ctypes.string_at(ptr, total_bytes)
             finally:
                 k32.UnmapViewOfFile(ptr)
@@ -2235,7 +2255,7 @@ class Controller:
         k32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
         read_only = 4
-        mapping = k32.OpenFileMappingW(read_only, 0, f'Local\\illama_stage_activity_{pid}_{occurrence}')
+        mapping = k32.OpenFileMappingW(read_only | 2, 0, f'Local\\illama_stage_activity_{pid}_{occurrence}')
         if not mapping:
             return None
         try:
@@ -2253,10 +2273,12 @@ class Controller:
                 return None
             offset = (32 + count + 3) & ~3
             size = offset + count * 4
-            view = k32.MapViewOfFile(mapping, read_only, 0, 0, size)
+            view = k32.MapViewOfFile(mapping, read_only | 2, 0, 0, size)
             if not view:
                 return None
             try:
+                # Renew this PC's viewer lease only after validating the complete mapping.
+                ctypes.c_uint32.from_address(view + 28).value = k32.GetTickCount() & 0xffffffff
                 for attempt in range(3):
                     if attempt:
                         time.sleep(0.001)
@@ -4182,7 +4204,7 @@ def make_server(app, host, port, worker=False, api_only=False):
                             finally:app.api.lock.release()
                         elif role=='request':
                             backend,request=app.preset_head.upstream(body)
-                            with illama_vision.restore_wire_images(request,body.get('images',[])) as forwarded:
+                            with _active_sampler_request(app.preset_head), illama_vision.restore_wire_images(request,body.get('images',[])) as forwarded:
                                 with backend.request('/v1/chat/completions',forwarded) as upstream:
                                     self.send_response(upstream.status)
                                     self.send_header('Content-Type',upstream.headers.get('Content-Type','application/json'))
