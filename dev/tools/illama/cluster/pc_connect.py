@@ -1864,7 +1864,7 @@ class Controller:
         if 'tuning' not in result: raise Problem(node['name'] + ': 상대 PC의 연결 관리자가 메모리 배치 원격 설정을 지원하지 않습니다. 코드를 업데이트하십시오.', 502)
         return {'name': node['name'], 'tuning': result['tuning'], 'memory': result.get('memory', {})}
 
-    def monitor(self, force=False):
+    def monitor(self, force=False, placement_only=False):
         """This PC and every registered worker: RAM/GPU readings, fetched in parallel with a short timeout."""
         with self.guard:
             nodes = copy.deepcopy(self.saved['nodes'])
@@ -1885,7 +1885,7 @@ class Controller:
                 if legacy and legacy[0]==node.get('url') and time.monotonic()<legacy[1]:
                     r=query('status')
                 else:
-                    try:r = query('monitor', {'force': True} if force else {})
+                    try:r = query('monitor', {'placement_only': True} if placement_only else {'force': True} if force else {})
                     except Problem as exc:
                         if getattr(exc,'worker_http_status',exc.status)!=404:raise
                         with self.guard:self._legacy_monitors[node['id']]=(node.get('url'),time.monotonic()+30)
@@ -1896,6 +1896,8 @@ class Controller:
                           {'id': node['id'], 'name': node['name'], 'online': True, 'error': '상대 PC의 연결 관리자가 상태 표시를 지원하지 않습니다. 코드를 업데이트하십시오.'}
             except Problem as exc:
                 rows[i] = {'id': node['id'], 'name': node['name'], 'online': False, 'error': str(exc)}
+        if placement_only:
+            runtime_residency.invalidate(self)
         threads = [threading.Thread(target=fetch, args=(i, n), daemon=True) for i, n in enumerate(nodes)]
         for t in threads: t.start()
         for t in threads: t.join(5)
@@ -1951,9 +1953,10 @@ class Controller:
             finally:
                 front.guard.release()
 
-    def move_experts(self, body):
-        pc = str(body.get('pc') or '').strip()
-        pid = body.get('pid')
+    @staticmethod
+    def _validated_move(body):
+        if not isinstance(body, dict):
+            raise Problem('잘못된 전문가 이동 요청입니다.')
         layer = body.get('layer')
         experts = body.get('experts')
         target = str(body.get('target') or 'gpu').strip().lower()
@@ -1966,6 +1969,52 @@ class Controller:
         if target not in ('gpu', 'ram', 'file'):
             raise Problem('이동 대상 위치는 gpu(VRAM), ram(RAM), file(SSD)만 지원합니다.')
 
+        return {'layer': layer, 'experts': list(dict.fromkeys(experts)), 'target': target}
+
+    def move_experts(self, body):
+        pc = str(body.get('pc') or 'local').strip() or 'local'
+        pid = body.get('pid')
+        if pid is not None and (type(pid) is not int or pid <= 0):
+            raise Problem('잘못된 엔진 PID입니다.')
+        batch = 'jobs' in body
+        jobs = body.get('jobs') if batch else [body]
+        if not isinstance(jobs, list) or not 1 <= len(jobs) <= 512:
+            raise Problem('한 번에 최대 512개 레이어를 이동할 수 있습니다.')
+        jobs = [self._validated_move(job) for job in jobs]
+        front = getattr(getattr(self, 'front', None), 'proc', None)
+        if pc != 'local' and (front is None or front.poll() is not None):
+            with self.guard:
+                node = next((copy.deepcopy(n) for n in self.saved['nodes'] if n['id'] == pc), None)
+            if not node:
+                raise Problem('등록되지 않은 PC입니다.', 404)
+            payload = {'jobs': jobs} if batch else jobs[0]
+            return remote(node, 'residency/move-experts', dict(payload, pid=pid),
+                          timeout=120 if batch else 40, detail=True)
+        # A local stage may be controlled by a sampler on the last PC.
+        llama = getattr(self, 'llama', None)
+        head = getattr(llama, 'remote_head', None)
+        if batch and head and (front is None or front.poll() is not None):
+            try:
+                return remote(head.node, 'residency/move-experts', {'jobs': jobs}, timeout=120, detail=True)
+            finally:
+                runtime_residency.invalidate(self)
+        done = []
+        try:
+            for job in jobs:
+                try:
+                    result = self._move_expert_layer(pc, pid, **job)
+                except Problem as exc:
+                    if not batch:
+                        raise
+                    raise Problem(f"{len(done)}/{len(jobs)}개 레이어 완료. 레이어 {job['layer']}에서 중단 · {exc}", exc.status)
+                if not batch:
+                    return result
+                done.append(job['layer'])
+            return {'ok': True, 'completed': done}
+        finally:
+            runtime_residency.invalidate(self)
+
+    def _move_expert_layer(self, pc, pid, layer, experts, target):
         def _relax_slot_limits(limits_map, pc_key, eff_pid):
             if not isinstance(limits_map, dict) or not eff_pid:
                 return None
@@ -2011,11 +2060,7 @@ class Controller:
             eff_pid = pid if (type(pid) is int and pid > 0) else front.proc.pid
             adjusted = _relax_slot_limits(getattr(front, 'layer_slot_limits', None), pc_key, eff_pid)
             line = 'move-experts {} {} {}'.format(layer, target, ' '.join(str(x) for x in experts))
-            try:
-                res = self.front_control(front, line, 60)
-            finally:
-                # A batch can advance individual experts before a later one fails.
-                runtime_residency.invalidate(self)
+            res = self.front_control(front, line, 60)
             if isinstance(res, dict) and res.get('event') == 'error':
                 raise Problem(str(res.get('error') or '전문가 이동 실패'), 400)
             # Invalidate remote peer residency cache even if UI omitted explicit pc id.
@@ -2041,14 +2086,6 @@ class Controller:
             if adjusted is not None:
                 out['adjusted_limits'] = adjusted
             return out
-        if pc and pc != 'local':
-            with self.guard:
-                node = next((copy.deepcopy(n) for n in self.saved['nodes'] if n['id'] == pc), None)
-            if not node:
-                raise Problem('등록되지 않은 PC입니다.', 404)
-            res = remote(node, 'residency/move-experts', {'pid': pid, 'layer': layer, 'experts': experts, 'target': target}, timeout=30)
-            runtime_residency.invalidate(self)
-            return res
         llama_obj = getattr(self, 'llama', None)
         backends = [llama_obj, getattr(getattr(self, 'preset_head', None), 'backend', None)]
         chosen = None
@@ -2062,12 +2099,14 @@ class Controller:
                 if pid is None or proc.pid == pid:
                     chosen = b
                     break
-        if chosen is None:
+        if chosen is None and fallback is not None:
+            stages = getattr(getattr(self, 'stages', None), 'procs', ())
+            if not any(p.pid == pid and p.poll() is None for p, _ in stages):
+                raise Problem('표시된 추론 엔진이 교체되었습니다. 배치를 새로 확인하십시오.', 409)
             chosen = fallback
         if chosen is None and llama_obj is not None and getattr(llama_obj, 'remote_head', None) is not None:
             rh_node = llama_obj.remote_head.node
-            res = remote(rh_node, 'residency/move-experts', {'pid': None, 'layer': layer, 'experts': experts, 'target': target}, timeout=30)
-            runtime_residency.invalidate(self)
+            res = remote(rh_node, 'residency/move-experts', {'pid': None, 'layer': layer, 'experts': experts, 'target': target}, timeout=40, detail=True)
             return res
         if chosen is None:
             raise Problem('실시간 전문가 이동을 지원하는 추론 엔진이 실행 중이지 않습니다.', 409)
@@ -2090,7 +2129,6 @@ class Controller:
             raise Problem(str(msg or f'전문가 이동 실패 (HTTP {exc.code})'), exc.code)
         except OSError as exc:
             raise Problem(f'엔진 연결 실패: {exc}', 502)
-        runtime_residency.invalidate(self)
         return data
 
     def _read_native_activity(self, expected_pid):
@@ -2642,10 +2680,12 @@ class Controller:
             if not node:
                 raise Problem('등록되지 않은 PC입니다.', 404)
             fwd = {k: v for k, v in body.items() if k != 'pc'}
-            res = remote(node, 'residency/move-component', fwd, timeout=60)
+            res = remote(node, 'residency/move-component', fwd, timeout=70, detail=True)
             runtime_residency.invalidate(self)
             return res
-        model_id = body.get('model') or self._active_model_id()
+        sampler = getattr(getattr(self, 'preset_head', None), 'backend', None)
+        sampler_model = getattr(sampler, 'model', None) or {}
+        model_id = body.get('model') or sampler_model.get('id') or self._active_model_id()
         if not model_id:
             raise Problem('현재 로드된 모델이 없습니다.', 409)
         model_id = engines.canonical_model_id(model_id)
@@ -2702,8 +2742,12 @@ class Controller:
             proc = getattr(b, 'proc', None)
             port = getattr(b, 'port', None)
             if proc is not None and proc.poll() is None and port:
+                if body.get('pid') is not None and proc.pid != body['pid']:
+                    continue
                 chosen = b
                 break
+        if body.get('pid') is not None and chosen is None and target != 'auto':
+            raise Problem('선택한 엔진에서 실시간 가중치 이동을 지원하지 않거나 PID가 변경되었습니다.', 409)
         if chosen is not None and target in ('gpu', 'ram'):
             url = f'http://127.0.0.1:{chosen.port}/illama/tensors/move'
             payload = json.dumps({
@@ -2715,8 +2759,8 @@ class Controller:
             try:
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     mv = json.loads(resp.read().decode('utf-8', 'replace'))
-                    live_moved = bool(mv.get('live_moved', True))
                     moved_tensors = int(mv.get('moved_tensors', 0))
+                    live_moved = bool(mv.get('live_moved')) and moved_tensors > 0
             except urllib.error.HTTPError as exc:
                 raw = exc.read().decode('utf-8', 'replace')
                 if exc.code != 404:
@@ -2740,7 +2784,7 @@ class Controller:
             'live_moved': live_moved,
             'moved_tensors': moved_tensors,
             'reload': False,
-            'reload_pending': False if live_moved else bool(res.get('reload_pending')),
+            'reload_pending': not live_moved,
         }
 
     def _active_model_id(self):
@@ -4078,7 +4122,10 @@ def make_server(app, host, port, worker=False, api_only=False):
                         return self.reply(200, app.control_status())
                     if not self.path.startswith('/worker/'): raise Problem('Not found', 404)
                     if app.worker_server is not self.server: raise Problem('작업기가 꺼져 있습니다.', 409)
-                    if self.path == '/worker/monitor': result = app.worker_status(detailed=True, force_residency=bool((body or {}).get('force')))
+                    if self.path == '/worker/monitor':
+                        if (body or {}).get('placement_only'):
+                            runtime_residency.invalidate(app)
+                        result = app.worker_status(detailed=True, force_residency=bool((body or {}).get('force')))
                     elif self.path == '/worker/start': result = app.start_back(body)
                     elif self.path == '/worker/stop': result = app.stop_back(body.get('session', ''))
                     elif self.path == '/worker/front/start': result = app.host_front(body)
@@ -4168,6 +4215,8 @@ def make_server(app, host, port, worker=False, api_only=False):
                         action = self.path.removeprefix('/worker/residency/')
                         if action == 'move-experts':
                             data = app.move_experts({**body, 'pc': 'local'})
+                        elif action == 'move-component':
+                            data = app.move_component({**body, 'pc': 'local'})
                         elif action == 'slot-limits':
                             data = app.layer_slot_limits({**body, 'pc': 'local'})
                         elif action == 'invalidate':
@@ -4204,7 +4253,8 @@ def make_server(app, host, port, worker=False, api_only=False):
                 elif self.path == '/api/worker/start': result = app.start_worker()
                 elif self.path == '/api/worker/stop': result = app.stop_worker()
                 elif self.path == '/api/worker/pairing': result = app.pairing()
-                elif self.path == '/api/monitor': result = app.monitor(force=bool((body or {}).get('force')))
+                elif self.path == '/api/monitor':
+                    result = app.monitor(force=bool((body or {}).get('force')), placement_only=bool((body or {}).get('placement_only')))
                 elif self.path == '/api/residency/move-experts': result = app.move_experts(body)
                 elif self.path == '/api/residency/expert-activity': result = app.expert_activity(body)
                 elif self.path == '/api/residency/move-component': result = app.move_component(body)

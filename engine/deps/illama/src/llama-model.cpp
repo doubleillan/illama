@@ -4641,6 +4641,14 @@ int32_t llama_model::move_component_tensors(const char * component, int32_t laye
         return 0;
     }
 
+    if (target_gpu) {
+        size_t avail = 0, total = 0;
+        ggml_backend_dev_memory(gpu_dev, &avail, &total);
+        if (total && (total_bytes > avail || avail - total_bytes < (256ULL << 20))) {
+            err = "GPU 연산용 여유 공간을 남기면 가중치를 이동할 VRAM이 부족합니다.";
+            return -1;
+        }
+    }
     ggml_backend_buffer_ptr new_buf { ggml_backend_buft_alloc_buffer(dst_buft, total_bytes) };
     if (!new_buf && !target_gpu && dst_buft != ggml_backend_cpu_buffer_type()) {
         // Fallback to standard CPU RAM if OS pinned-memory limit is reached.
@@ -4663,95 +4671,49 @@ int32_t llama_model::move_component_tensors(const char * component, int32_t laye
     const size_t eff_align = std::max<size_t>(ggml_backend_buft_get_alignment(dst_buft), 32);
     uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(new_buf.get());
     size_t offset = 0;
-    std::vector<uint8_t> staging;
-    std::unordered_set<ggml_backend_buffer_t> touched_gpu_bufs;
-
+    // Prepare the complete destination before publishing any new addresses.
+    // A tensor copy between CPU and CUDA already uses the host address directly.
+    std::vector<ggml_tensor> prepared;
+    prepared.reserve(to_move.size());
+    std::unordered_set<ggml_backend_buffer_t> touched;
     for (ggml_tensor * t : to_move) {
-        if (!target_gpu && t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
-            touched_gpu_bufs.insert(t->buffer);
+        touched.insert(t->buffer);
+        auto & dst = prepared.emplace_back(*t);
+        dst.buffer = new_buf.get();
+        dst.data = base + offset;
+        dst.extra = nullptr;
+        if (ggml_backend_buffer_init_tensor(dst.buffer, &dst) != GGML_STATUS_SUCCESS) {
+            err = "이동할 텐서의 대상 버퍼를 초기화하지 못했습니다.";
+            return -1;
         }
-        const size_t nbytes = ggml_nbytes(t);
-        const size_t alloc_sz = ggml_backend_buft_get_alloc_size(dst_buft, t);
-        staging.resize(nbytes);
-        ggml_backend_tensor_get(t, staging.data(), 0, nbytes);
-
-        t->buffer = new_buf.get();
-        t->data   = base + offset;
-        ggml_backend_buffer_init_tensor(new_buf.get(), t);
-        ggml_backend_tensor_set(t, staging.data(), 0, nbytes);
-
-        offset += GGML_PAD(alloc_sz, eff_align);
+        ggml_backend_tensor_copy(t, &dst);
+        offset += GGML_PAD(ggml_backend_buft_get_alloc_size(dst_buft, t), eff_align);
     }
-
-    // Track new buffer ownership on the model.
+    // Never free and reallocate a partially occupied buffer: other layers and
+    // their captured graphs may still refer to it, and allocation can fail.
+    // Retire only source buffers whose last live weight has moved.
+    const auto added_buffer = new_buf.get();
     std::vector<ggml_backend_buffer_ptr> added;
     added.push_back(std::move(new_buf));
     pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(nullptr), std::move(added));
-
-    // When moving weights out of GPU to RAM, compact partially-emptied GPU buffers so VRAM is physically freed.
-    if (!target_gpu && !touched_gpu_bufs.empty()) {
-        for (ggml_backend_buffer_t old_buf : touched_gpu_bufs) {
-            std::vector<ggml_tensor *> remaining;
-            ggml_backend_buffer_type_t gpu_buft = ggml_backend_buffer_get_type(old_buf);
-            const size_t g_align = std::max<size_t>(ggml_backend_buft_get_alignment(gpu_buft), 32);
-            size_t rem_bytes = 0;
-            for (const auto & [_, t] : tensors_by_name) {
-                if (t && t->buffer == old_buf && t->data && !t->view_src) {
-                    remaining.push_back(t);
-                    rem_bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(gpu_buft, t), g_align);
-                }
-            }
-            if (remaining.empty() || rem_bytes == 0) {
-                continue; // fully emptied: released below
-            }
-            if (rem_bytes + (4ULL << 20) >= ggml_backend_buffer_get_size(old_buf)) {
-                continue; // negligible savings
-            }
-            // Stage remaining GPU tensors in host RAM, free the old larger GPU buffer first, then allocate compact GPU buffer.
-            std::vector<std::vector<uint8_t>> host_copies(remaining.size());
-            for (size_t i = 0; i < remaining.size(); ++i) {
-                const size_t nb = ggml_nbytes(remaining[i]);
-                host_copies[i].resize(nb);
-                ggml_backend_tensor_get(remaining[i], host_copies[i].data(), 0, nb);
-            }
-            for (auto & [_, bufs] : pimpl->ctxs_bufs) {
-                bufs.erase(std::remove_if(bufs.begin(), bufs.end(), [&](const ggml_backend_buffer_ptr & b) {
-                    return b && b.get() == old_buf;
-                }), bufs.end());
-            }
-            ggml_backend_buffer_ptr compact_buf { ggml_backend_buft_alloc_buffer(gpu_buft, rem_bytes) };
-            if (compact_buf) {
-                ggml_backend_buffer_set_usage(compact_buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-                uint8_t * gbase = (uint8_t *) ggml_backend_buffer_get_base(compact_buf.get());
-                size_t goff = 0;
-                for (size_t i = 0; i < remaining.size(); ++i) {
-                    ggml_tensor * t = remaining[i];
-                    const size_t nb = host_copies[i].size();
-                    const size_t asz = ggml_backend_buft_get_alloc_size(gpu_buft, t);
-                    t->buffer = compact_buf.get();
-                    t->data   = gbase + goff;
-                    ggml_backend_buffer_init_tensor(compact_buf.get(), t);
-                    ggml_backend_tensor_set(t, host_copies[i].data(), 0, nb);
-                    goff += GGML_PAD(asz, g_align);
-                }
-                std::vector<ggml_backend_buffer_ptr> cadded;
-                cadded.push_back(std::move(compact_buf));
-                pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(nullptr), std::move(cadded));
-            }
-        }
+    for (size_t i = 0; i < prepared.size(); ++i) {
+        ggml_tensor * t = to_move[i];
+        t->buffer = prepared[i].buffer;
+        t->data = prepared[i].data;
+        t->extra = prepared[i].extra;
     }
-
-    // Release any old buffers with zero remaining live tensors.
-    std::unordered_set<ggml_backend_buffer_t> live_bufs;
-    live_bufs.reserve(tensors_by_name.size());
     for (const auto & [_, t] : tensors_by_name) {
-        if (t && t->buffer) {
-            live_bufs.insert(t->buffer);
+        if (!t) continue;
+        if (t->view_src && touched.count(t->buffer) && t->view_src->buffer == added_buffer) {
+            t->buffer = t->view_src->buffer;
+            t->data = (uint8_t *) t->view_src->data + t->view_offs;
+            t->extra = t->view_src->extra;
         }
     }
+    for (const auto & [_, t] : tensors_by_name) if (t) touched.erase(t->buffer);
     for (auto & [_, bufs] : pimpl->ctxs_bufs) {
         bufs.erase(std::remove_if(bufs.begin(), bufs.end(), [&](const ggml_backend_buffer_ptr & b) {
-            return b && !live_bufs.count(b.get());
+            return b && touched.count(b.get());
         }), bufs.end());
     }
 

@@ -789,8 +789,8 @@ function openExpertModal(ctx){
    }catch(e){showMoveStatus(e.message,true);}
    finally{
     // A batch can move some experts before returning an error.
-    await pollMonitor(true,{afterCurrent:true});
     btnGpu.disabled=btnRam.disabled=btnSsd.disabled=false;
+    await pollMonitor(true,{afterCurrent:true,placementOnly:true});
    }
   };
   const btnGpu=el('button','compact move-btn move-gpu','VRAM에 적재');btnGpu.type='button';btnGpu.onclick=()=>runMove('gpu');
@@ -832,11 +832,11 @@ function componentMoveControls(component,layer,items,targetCtx){
   status.className='comp-move-status';
   status.textContent=`${label} 이동 중…`;
   try{
-   const body={pc:targetCtx.pc==='local'?'':targetCtx.pc,component,target};
+   const body={pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,component,target};
    if(layer!==null&&layer!==undefined)body.layer=layer;
    const res=await api('/api/residency/move-component',body);
-   status.textContent=res.reload_pending?'저장됨 (응답 후 적용)':`${label} 적용됨`;
-   await pollMonitor(true,{afterCurrent:true});
+   status.textContent=res.reload_pending?'저장됨 (다음 로드 시 적용)':`${label} 적용됨`;
+   await pollMonitor(true,{afterCurrent:true,placementOnly:true});
   }catch(e){
    status.className='comp-move-status error';
    status.textContent=e.message||'변경 실패';
@@ -907,11 +907,9 @@ function expertLayerSliderControl(layer,data,targetCtx){
   slider.disabled=true;expertSliderBusy++;
   status.className='exp-slider-status';
   status.textContent=`${plan.experts.length}개 ${plan.target==='gpu'?'VRAM':'RAM'} 이동 중…`;
-  let ok=false;
   try{
    await api('/api/residency/move-experts',{pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,layer,experts:plan.experts,target:plan.target});
    status.textContent='적용됨';
-   ok=true;
   }catch(e){
    slider.value=String(cur);val.textContent=`VRAM ${cur}/${total}`;
    status.className='exp-slider-status error';
@@ -920,7 +918,7 @@ function expertLayerSliderControl(layer,data,targetCtx){
    slider.disabled=false;
    expertSliderBusy=Math.max(0,expertSliderBusy-1);
   }
-  if(ok)await pollMonitor(true,{afterCurrent:true});
+  await pollMonitor(true,{afterCurrent:true,placementOnly:true});
  });
  bar.append(slider,val,status);
  return bar;
@@ -979,21 +977,23 @@ function expertGroupSliderControl(items,targetCtx){
   if(!jobs.length)return;
   slider.disabled=true;expertSliderBusy++;
   status.className='exp-slider-status';
-  let done=0,failed=0;
+  status.textContent=`레이어 ${jobs.length}개 이동 중…`;
   try{
-   for(const job of jobs){
-    status.textContent=`일괄 이동 중 (${done}/${jobs.length})…`;
-    try{
-     await api('/api/residency/move-experts',{pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,layer:job.layer,experts:job.plan.experts,target:job.plan.target});
-     done++;
-    }catch(e){failed++;}
-   }
-   status.textContent=failed?`완료 (${done}/${jobs.length}, 실패 ${failed})`:`전체 적용됨 (${done}레이어)`;
+   const res=await api('/api/residency/move-experts',{
+    pc:targetCtx.pc==='local'?'':targetCtx.pc,pid:targetCtx.pid,
+    jobs:jobs.map(({layer,plan})=>({layer,experts:plan.experts,target:plan.target}))
+   });
+   if(res.completed?.length!==jobs.length)throw Error('일괄 이동 응답이 불완전합니다. 양쪽 연결 관리자 버전을 확인하십시오.');
+   status.textContent=`전체 적용됨 (${jobs.length}레이어)`;
+  }catch(e){
+   status.className='exp-slider-status error';
+   status.textContent=e.message||'일괄 이동 실패';
+   notice(status.textContent,true);
   }finally{
    slider.disabled=false;
    expertSliderBusy=Math.max(0,expertSliderBusy-1);
   }
-  await pollMonitor(true,{afterCurrent:true});
+  await pollMonitor(true,{afterCurrent:true,placementOnly:true});
  });
  bar.append(slider,val,status);
  return bar;
@@ -2653,11 +2653,11 @@ if($('residency-toggle-all'))$('residency-toggle-all').onclick=()=>{
 };
 
 let monitorRequest=null;
-async function pollMonitor(forceResidency=false,{afterCurrent=false}={}){
+async function pollMonitor(forceResidency=false,{afterCurrent=false,placementOnly=false}={}){
  if(!csrf||document.querySelector('[data-panel=resources]').hidden||document.hidden)return;
  if(afterCurrent&&monitorRequest)await monitorRequest;
  if(monitorRequest)return;
- monitorRequest=api('/api/monitor',forceResidency?{force:true}:{})
+ monitorRequest=api('/api/monitor',placementOnly?{placement_only:true}:forceResidency?{force:true}:{})
   .then(r=>renderMonitor(r.pcs,forceResidency,r.pc_exec||null))
   .catch(e=>{
    if(activeExpertModal?.isOpen())activeExpertModal.refresh([]);

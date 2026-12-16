@@ -113,5 +113,20 @@ int main()try {
     check(!tier.set_layer_slot_limits(0,{0,0,0},err) && count_tiers()==tight,"impossible limits must not change placement");
     check(tier.set_layer_slot_limits(0,{-1,-1,-1},err),"clear layer limits");
     check(tier.run(0,&id,&weight,x.data(),out.data()),"inference after changing limits");
+    // Force a manual RAM extension, reuse its slots, then trim while the
+    // original arena is still live. The GPU table must follow each move.
+    std::vector<int32_t> batch;
+    for(int32_t e=0;e<g.n_experts;++e)if(tier.resident(0,e))batch.push_back(e);
+    check(batch.size()>=2,"fixture needs multiple VRAM residents");
+    const auto start_bytes=(uint64_t)(tier.arena_gib()*1073741824.0);
+    for(int pass=0;pass<3;++pass) {
+        check(tier.move_experts(0,batch,1,err),err);
+        for(auto e:batch)check(tier.in_arena(0,e)&&!tier.resident(0,e),"manual RAM ownership");
+        check(tier.move_experts(0,batch,0,err),err);
+        for(auto e:batch)check(!tier.in_arena(0,e)&&tier.resident(0,e),"manual GPU ownership");
+    }
+    if(tier.arena_gib()*1073741824.0>start_bytes)
+        check(tier.shrink_arena(start_bytes,err)>0,"manual tail trim");
+    output();
     std::printf("PASS %d cache resize checks; source reads=%d\n",checks,src.reads.load());return 0;
 }catch(const std::exception& e){std::fprintf(stderr,"FAIL after %d checks: %s\n",checks,e.what());return 1;}

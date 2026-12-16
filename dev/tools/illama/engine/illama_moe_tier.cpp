@@ -150,10 +150,14 @@ struct Arena {
     bool active() const { return base != nullptr || (owner && owner->segmented) || !extra_pinned.empty(); }
     bool is_segmented() const { return (owner && owner->segmented) || !extra_pinned.empty(); }
 #if defined(ILLAMA_MOE_CUDA)
-    int32_t alloc_extra_slot(int64_t need, int64_t NL, int64_t NX) {
-        if (need <= 0 || NL <= 0 || NX <= 0) return -1;
+    int32_t alloc_extra_slot(int64_t need, int64_t NL, int64_t NX, int count) {
+        if (need <= 0 || NL <= 0 || NX <= 0 || count <= 0 || (uint64_t) need > SIZE_MAX / count) return -1;
+        const size_t end = (size_t) used + count;
+        extra_pinned.reserve(extra_pinned.size() + count);
+        slot_ptrs.reserve(end);
+        off.reserve(end + 1);
         void* p = nullptr;
-        if (cudaHostAlloc(&p, (size_t) need, cudaHostAllocMapped) != cudaSuccess || !p) {
+        if (cudaHostAlloc(&p, (size_t) need * count, cudaHostAllocMapped) != cudaSuccess || !p) {
             (void) cudaGetLastError();
             return -1;
         }
@@ -165,12 +169,15 @@ struct Arena {
             for (int64_t i = 0; i < used; ++i) slot_ptrs[(size_t) i] = (uint8_t*) base + (size_t) off[(size_t) i];
         }
         const bool was_empty = (used == 0);
-        extra_pinned.push_back(p);
-        slot_ptrs.push_back((uint8_t*) p);
-        off.push_back(off.back() + (uint64_t) need);
         const int32_t slot = (int32_t) used;
-        ++used;
-        bytes += (uint64_t) need;
+        // The first slot owns this allocation. Null entries mark its continuation.
+        for (int i = 0; i < count; ++i) {
+            extra_pinned.push_back(i == 0 ? p : nullptr);
+            slot_ptrs.push_back((uint8_t*) p + (size_t) i * need);
+            off.push_back(off.back() + (uint64_t) need);
+        }
+        used += count;
+        bytes += (uint64_t) need * count;
         built = true;
         if (was_empty) pinned = true;
         return slot;
@@ -2857,7 +2864,7 @@ bool IllamaMoeTier::reconcile_ranked_arena(uint64_t budget, std::string& err, bo
                    count[(size_t) layer]++ >= layer_slot_limit(*im_, layer, 1);
         });
     }
-    const auto wanted=residency::ram_prefix(candidates,gpu,std::min(budget,a.is_segmented()?a.owner->capacity:a.bytes));
+    const auto wanted=residency::ram_prefix(candidates,gpu,std::min(budget,a.owner && a.owner->segmented?a.owner->capacity:a.bytes));
     if(a.is_segmented()) {
         // Fast O(N) path for retain_only (e.g. VRAM resize_cache promoting a few dozen experts):
         // simply unmap newly GPU-resident duplicates without memmoving 37+ GiB of RAM!
@@ -6711,7 +6718,7 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
     Arena& a = im_->gpu->arena;
     if (a.bytes == 0 || keep_bytes >= a.bytes) return 0;
     // slots [0, k) end at or before keep_bytes
-    const int64_t k = std::max<int64_t>(0, (int64_t) (std::upper_bound(a.off.begin(), a.off.begin() + a.used + 1, keep_bytes) - a.off.begin()) - 1);
+    int64_t k = std::max<int64_t>(0, (int64_t) (std::upper_bound(a.off.begin(), a.off.begin() + a.used + 1, keep_bytes) - a.off.begin()) - 1);
     if (k >= a.used && a.off.back() >= a.bytes) return 0;
     const illama::core::PinnedArena& o = *a.owner;
     if (!o.segmented && (o.by_need || o.slice_bytes || o.locked_bytes || (o.mapping_base && o.mapping_base != o.base) || o.registered_bytes != o.capacity ||
@@ -6740,6 +6747,21 @@ int64_t IllamaMoeTier::shrink_arena(uint64_t keep_bytes, std::string& err) {
     // Keep the current prefix, including experts admitted by runtime replacement.
     // Invalidate before unregistering pages, including on failed/partial shrink.
     im_->gpu->direct_layers.clear();
+    // Manual extensions are separate allocations, not segments of the owner.
+    const int64_t base_slots = a.used - (int64_t) a.extra_pinned.size();
+    if (!a.extra_pinned.empty()) {
+        while (k > base_slots && k < a.used && !a.extra_pinned[(size_t) (k - base_slots)]) --k;
+        const size_t keep = (size_t) std::max<int64_t>(0, k - base_slots);
+        for (size_t i = keep; i < a.extra_pinned.size(); ++i)
+            if (a.extra_pinned[i]) cudaFreeHost(a.extra_pinned[i]);
+        a.extra_pinned.resize(keep);
+        if (k >= base_slots) {
+            drop(k);
+            im_->pf_n = 0;
+            sync_vram_direct_table(*im_);
+            return (int64_t) (before - a.bytes);
+        }
+    }
     drop(k);
     im_->pf_n = 0;   // staged prefetches may name a dropped expert
     std::string why;
@@ -6786,7 +6808,8 @@ int64_t IllamaMoeTier::grow_arena(uint64_t target_bytes, std::string& err) {
         o.registered_bytes != o.capacity || o.backing != illama::core::PageBacking::NormalPages)) {
         return 0;
     }
-    if (o.reserved_capacity <= a.bytes) return 0;
+    // The owner can grow again once the manual tail has been reclaimed.
+    if (!a.extra_pinned.empty() || o.reserved_capacity <= a.bytes) return 0;
     const uint64_t clamped_target = std::min(target_bytes, o.reserved_capacity);
     if (clamped_target <= a.bytes) return 0;
 
@@ -8209,7 +8232,7 @@ bool IllamaMoeTier::set_layer_slot_limits(int64_t layer, const std::array<int32_
     im.admitted = std::max<int64_t>(0, im.admitted - drop_vram);
     gp.arena.file_tier += drop_vram + drop_ram;
     im.pf_n = 0;
-    sync_vram_direct_table(im);
+    sync_vram_direct_table(im, layer);
     return true;
 #else
     (void) layer; (void) limits;
@@ -8271,10 +8294,34 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         }
     }
 
-    // Manual expert moves always override user-configured layer slot caps and dynamically adjust them afterward.
-    const bool had_limits = im.layer_slot_limits.contains(layer);
-    const bool limited = false;
-    auto allows = [&](std::initializer_list<std::pair<int32_t, int>>) { return true; };
+    // The controller may have relaxed limits before submitting the move.
+    // Reject a still-capped destination before changing any addresses.
+    const bool limited = im.layer_slot_limits.contains(layer);
+    if (limited) {
+        const auto current = layer_slot_counts(im, layer);
+        const auto cap = im.layer_slot_limits.at(layer)[target_tier];
+        const auto incoming = std::count_if(clean.begin(), clean.end(), [&](int32_t e) {
+            return expert_tier(im, layer, e) != target_tier;
+        });
+        if (cap >= 0 && current[target_tier] + incoming > cap) {
+            err = "대상 레이어의 슬롯 상한이 부족합니다.";
+            return false;
+        }
+    }
+    auto allows = [&](std::initializer_list<std::pair<int32_t, int>> moves) {
+        if (!limited) return true;
+        auto after = layer_slot_counts(im, layer);
+        for (auto [e, tier] : moves) if (e >= 0) {
+            --after[expert_tier(im, layer, e)];
+            ++after[tier];
+        }
+        const auto& caps = im.layer_slot_limits.at(layer);
+        for (int k = 0; k < 3; ++k) if (caps[k] >= 0 && after[k] > caps[k]) {
+            err = "가중치 교체가 레이어 슬롯 상한을 초과합니다.";
+            return false;
+        }
+        return true;
+    };
     auto arena_slot_of = [&](int32_t e) -> int32_t {
         return gp.arena.active() && !gp.arena.slot_of.empty() ? gp.arena.slot_of[(size_t) (layer * NX + e)] : -1;
     };
@@ -8282,22 +8329,35 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         if (s < 0 || (size_t) (s + 1) >= gp.arena.off.size()) return 0;
         return (int64_t) (gp.arena.off[(size_t) s + 1] - gp.arena.off[(size_t) s]);
     };
+    // Index free slots once per request, including retired background writes.
+    std::map<int64_t, std::vector<int32_t>> free_ram;
+    std::map<int64_t, int> pending_ram;
+    if (target_tier != 2) {
+        std::vector<uint8_t> taken((size_t) gp.arena.used);
+        for (int32_t slot : gp.arena.slot_of)
+            if (slot >= 0 && slot < gp.arena.used) taken[slot] = 1;
+        if (im.rebal) for (const auto& job : im.rebal->inflight)
+            if (job->slot >= 0 && job->slot < gp.arena.used) taken[job->slot] = 1;
+        for (int32_t slot = 0; slot < gp.arena.used; ++slot)
+            if (!taken[slot]) free_ram[arena_slot_size(slot)].push_back(slot);
+        for (auto e : clean) if (arena_slot_of(e) < 0) ++pending_ram[expert_bytes(layer, e)];
+    }
     auto find_free_arena_slot = [&](int64_t need) -> int32_t {
-        if (!gp.arena.active() || gp.arena.used <= 0) return -1;
-        std::vector<uint8_t> taken((size_t) gp.arena.used, 0);
-        for (int32_t s : gp.arena.slot_of) {
-            if (s >= 0 && s < gp.arena.used) taken[(size_t) s] = 1;
+        auto& slots = free_ram[need];
+        if (target_tier != 1 && slots.empty()) return -1;
+        int remaining = pending_ram[need]--;
+        if (slots.empty()) {
+            if (need <= 0 || remaining <= 0) return -1;
+            const int batch = (int) std::min<int64_t>(remaining, std::max<int64_t>(1, (64LL << 20) / need));
+            const uint64_t floor = (uint64_t) (std::max(0.0, im.cfg.mem_floor_gib) * 1073741824.0);
+            if (moe_sys::mem_available_bytes() < floor + (uint64_t) batch * need) return -1;
+            const int first = gp.arena.alloc_extra_slot(need, im.g.n_layers, NX, batch);
+            if (first < 0) return -1;
+            for (int i = batch - 1; i >= 0; --i) slots.push_back(first + i);
         }
-        // A retired slot has no owner in slot_of while the background reader writes it.
-        if (im.rebal) {
-            for (const auto& job : im.rebal->inflight) {
-                if (job->slot >= 0 && job->slot < gp.arena.used) taken[(size_t) job->slot] = 1;
-            }
-        }
-        for (int32_t s = 0; s < gp.arena.used; ++s) {
-            if (!taken[(size_t) s] && arena_slot_size(s) == need) return s;
-        }
-        return -1;
+        const int slot = slots.back();
+        slots.pop_back();
+        return slot;
     };
     auto assign_arena_slot = [&](int32_t e, int32_t s) {
         gp.arena.slot_of[(size_t) (layer * NX + e)] = s;
@@ -8337,20 +8397,24 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         }
         return {best_l, best_e};
     };
-    auto find_free_vram_slot = [&](int64_t need) -> int32_t {
-        const int64_t ntot = gp.cache->total_slots();
-        std::vector<bool> used((size_t) ntot, false);
-        for (int64_t l = 0; l < im.g.n_layers; ++l) {
+    std::multimap<int64_t, int32_t> free_vram;
+    if (target_tier == 0 && gp.cache) {
+        const auto count = gp.cache->total_slots();
+        std::vector<bool> taken((size_t) count);
+        for (int64_t l = 0; l < im.g.n_layers; ++l)
             for (int64_t e = 0; e < NX; ++e) {
-                const auto slot = gp.cache->slot_of(l, e);
-                if (slot >= 0 && slot < ntot) used[(size_t) slot] = true;
+                const int32_t slot = gp.cache->slot_of(l, e);
+                if (slot >= 0 && slot < count) taken[slot] = true;
             }
-        }
-        for (int32_t slot = 0; slot < (int32_t) ntot; ++slot) {
-            if (!used[(size_t) slot] && gp.cache->slot_capacity(slot) >= need)
-                return slot;
-        }
-        return -1;
+        for (int32_t slot = 0; slot < count; ++slot)
+            if (!taken[slot] && gp.cache->device_slot(slot)) free_vram.emplace(gp.cache->slot_capacity(slot), slot);
+    }
+    auto find_free_vram_slot = [&](int64_t need) -> int32_t {
+        auto it = free_vram.lower_bound(need);
+        if (it == free_vram.end()) return -1;
+        const auto slot = it->second;
+        free_vram.erase(it);
+        return slot;
     };
     auto pick_arena_victim = [&](int64_t need, bool prefer_hot) -> int32_t {
         if (!gp.arena.active() || gp.arena.slot_of.empty()) return -1;
@@ -8429,6 +8493,18 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
         err = "VRAM 전문가 쓰기(H2D)에 실패했습니다. 기존 가중치를 복원했습니다.";
         return false;
     };
+    // Refresh even on a partially successful request. A captured graph must
+    // never reuse the addresses that belonged to evicted experts.
+    bool cross_layer = false;
+    struct Refresh {
+        MoeMoeImpl& im;
+        int64_t layer;
+        bool& cross;
+        ~Refresh() noexcept {
+            try { sync_vram_direct_table(im, cross ? -1 : layer); }
+            catch (...) { im.gpu->direct_layers.clear(); }
+        }
+    } refresh{im, layer, cross_layer};
     ++im.tick;
 
     for (int32_t e : clean) {
@@ -8446,8 +8522,10 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
             if (!limited || layer_vram_has_room(im, layer)) {
                 int32_t free = find_free_vram_slot(need);
                 if (free < 0) {
-                    // Grow VRAM pool on demand via cudaMalloc (overrides user margin when physical VRAM is available).
-                    free = gp.cache->alloc_extra_slot(need);
+                    // Avoid WDDM paging away the live graph and its workspace.
+                    size_t avail = 0, total = 0;
+                    if (cudaMemGetInfo(&avail, &total) == cudaSuccess && avail >= (size_t) need + (256ULL << 20))
+                        free = gp.cache->alloc_extra_slot(need);
                 }
                 if (free >= 0) {
                     if (!allows({{e, 0}})) return false;
@@ -8456,7 +8534,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                         if (!read_file(e, need)) return false;
                         src = tmp.data();
                     }
-                    if (!gp.cache->fill_slot_blocking(free, src, err, need) || cudaDeviceSynchronize() != cudaSuccess) {
+                    if (!gp.cache->fill_slot_blocking(free, src, err, need)) {
                         if (err.empty()) err = "VRAM 슬롯에 쓰지 못했습니다.";
                         return false;
                     }
@@ -8469,6 +8547,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 }
             }
             const auto [vic_l, vic] = pick_vram_victim_any(need);
+            cross_layer |= vic_l != layer;
             if (vic < 0 || vic_l < 0) { err = "VRAM에서 교체할 동일 크기의 슬롯이 부족합니다."; return false; }
             const int32_t sl = gp.cache->slot_of(vic_l, vic);
             if (a_sl >= 0) {
@@ -8499,6 +8578,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 int32_t a_vic = -1;
                 if (dst_a < 0) {
                     std::tie(a_vic_l, a_vic) = pick_arena_victim_any(need);
+                    cross_layer |= a_vic_l >= 0 && a_vic_l != layer;
                     if (a_vic >= 0 && a_vic_l >= 0) dst_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
                 }
                 if (vic_l == layer) {
@@ -8535,14 +8615,14 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 continue;
             }
             int32_t dst_a = a_sl >= 0 ? a_sl : find_free_arena_slot(need);
-            if (dst_a < 0) {
-                dst_a = gp.arena.alloc_extra_slot(need, im.g.n_layers, NX);
-            }
             if (v_sl >= 0) {
                 if (dst_a >= 0) {
                     if (a_sl < 0) {
-                        if (!read_gpu(v_sl, (size_t) need)) return false;
-                        std::memcpy(gp.arena.slot_ptr(dst_a), old_gpu.data(), (size_t) need);
+                        if (cudaMemcpy(gp.arena.slot_ptr(dst_a), gp.cache->device_slot(v_sl),
+                                       (size_t) need, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                            err = "VRAM 전문가를 RAM으로 복사하지 못했습니다.";
+                            return false;
+                        }
                         assign_arena_slot(e, dst_a);
                     }
                     gp.cache->forget(layer, e);
@@ -8564,6 +8644,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                     if (!im.last_use.empty()) im.last_use[(size_t) (layer * NX + e)] = im.tick;
                 } else {
                     const auto [a_vic_l, a_vic] = pick_arena_victim_any(need);
+                    cross_layer |= a_vic_l >= 0 && a_vic_l != layer;
                     if (a_vic < 0 || a_vic_l < 0) { err = "RAM 슬롯을 확보하지 못했습니다."; return false; }
                     const int32_t vic_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
                     if (!read_gpu(v_sl, (size_t) need)) return false;
@@ -8581,6 +8662,7 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
                 int32_t a_vic = -1;
                 if (dst_a < 0) {
                     std::tie(a_vic_l, a_vic) = pick_arena_victim_any(need);
+                    cross_layer |= a_vic_l >= 0 && a_vic_l != layer;
                     if (a_vic < 0 || a_vic_l < 0) { err = "RAM 아레나 슬롯을 확보하지 못했습니다."; return false; }
                     dst_a = gp.arena.slot_of[(size_t) (a_vic_l * NX + a_vic)];
                 }
@@ -8627,14 +8709,6 @@ bool IllamaMoeTier::move_experts(int64_t layer, const std::vector<int32_t>& req_
             if (a_sl >= 0) gp.arena.slot_of[(size_t) (layer * NX + e)] = -1;
         }
     }
-    if (had_limits) {
-        const auto after = layer_slot_counts(im, layer);
-        auto& lim = im.layer_slot_limits[layer];
-        for (int t = 0; t < 3; ++t) {
-            if (lim[t] >= 0) lim[t] = after[t];
-        }
-    }
-    sync_vram_direct_table(im);
     return true;
 #endif
 }

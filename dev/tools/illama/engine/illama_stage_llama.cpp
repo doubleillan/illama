@@ -140,6 +140,7 @@ static void emit_llama_tier_placement(
         const auto & geom = tier.geom();
         const int64_t lo_clamped = std::max<int64_t>(0, l_begin);
         const int64_t hi_clamped = std::min<int64_t>(geom.n_layers, l_end);
+        const auto frequencies = tier.recent_frequency_all_nonblocking();
         int64_t filled_gpu_experts = 0;
         for (int64_t l = lo_clamped; l < hi_clamped; ++l) {
             if (!geom.routed(l)) continue;
@@ -159,7 +160,9 @@ static void emit_llama_tier_placement(
                 if (!gpu && !ram) { row.file += bytes; row.file_experts.push_back((int) e); }
             }
             filled_gpu_experts += row.gpu;
-            row.recent_freq = tier.recent_frequency(l);
+            const size_t offset = (size_t) l * geom.n_experts;
+            if (offset + geom.n_experts <= frequencies.size())
+                row.recent_freq.assign(frequencies.begin() + offset, frequencies.begin() + offset + geom.n_experts);
             rows.push_back(std::move(row));
         }
         if (!cpu_only) {
@@ -2052,7 +2055,7 @@ bool serve_moe_move_experts(void * handle, int32_t layer, const int32_t * expert
     std::vector<int32_t> ids(experts, experts + n_experts);
     const bool ok = s->tier->move_experts(layer, ids, target_tier, err);
     if (!ok && err_buf && err_cap) std::snprintf(err_buf, err_cap, "%s", err.c_str());
-    if (ok) s->report_placement();
+    s->report_placement(); // A failed batch can have a committed prefix.
     return ok;
 }
 
