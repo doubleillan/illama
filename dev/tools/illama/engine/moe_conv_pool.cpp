@@ -158,7 +158,7 @@ struct MoeConvPool::Impl {
         } else
 #endif
         {
-            p = (uint8_t *) std::aligned_alloc(4096, ns * cfg.slab_bytes);
+            p = static_cast<uint8_t *>(::operator new(ns * cfg.slab_bytes, std::align_val_t{4096}, std::nothrow));
             if (!p) { err = "pool: out of host memory"; return false; }
         }
         extents.push_back(p);
@@ -414,7 +414,7 @@ MoeConvPool::~MoeConvPool() {
         return;
     }
 #endif
-    for (uint8_t * e : im.extents) std::free(e);
+    for (uint8_t * e : im.extents) ::operator delete(e, std::align_val_t{4096});
 }
 
 bool MoeConvPool::init(const MoePoolLayout & layout, const MoePoolConfig & cfg, std::string & err) {

@@ -28,6 +28,10 @@ void weighted_rows_sum(const float* parts, const float* w, int K, int64_t H, int
 // fused or not the sum is the same; w[k] == 0 (a dropped miss: its row was never computed) is skipped, as there.
 __global__ void decode_rows_sum_kernel(const float* __restrict__ parts, const float* __restrict__ w, int K, int64_t H,
                                        float* __restrict__ out) {
+    const int64_t row = blockIdx.y;
+    parts += row * K * H;
+    w += row * K;
+    out += row * H;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < H; i += (int64_t) gridDim.x * blockDim.x) {
         double s = 0.0;
         for (int k = 0; k < K; ++k) {
@@ -40,7 +44,11 @@ __global__ void decode_rows_sum_kernel(const float* __restrict__ parts, const fl
 }
 
 void decode_rows_sum(const float* parts, const float* w, int K, int64_t H, float* out, void* stream) {
+    decode_batch_sum(parts, w, K, H, 1, out, stream);
+}
+
+void decode_batch_sum(const float* parts, const float* w, int K, int64_t H, int rows, float* out, void* stream) {
     const unsigned blocks = (unsigned) std::min<int64_t>((H + 255) / 256, 1024);
-    decode_rows_sum_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(parts, w, K, H, out);
+    decode_rows_sum_kernel<<<dim3(blocks, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(parts, w, K, H, out);
     check("decode_rows_sum");
 }

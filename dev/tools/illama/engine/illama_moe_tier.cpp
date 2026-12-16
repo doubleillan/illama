@@ -380,6 +380,20 @@ struct SpecStash {
         }
         return false;
     }
+    // Only cancel when every part is still queued. A worker can already
+    // own a part even when left == kParts.
+    void prune(int64_t layer, int64_t seq, const int32_t* ids, int count) {
+        std::lock_guard<std::mutex> lk(mu);
+        int pending[kSlots] = {};
+        for (auto job : q) ++pending[job.first];
+        q.erase(std::remove_if(q.begin(), q.end(), [&](auto job) {
+            Slot& x = slot[job.first];
+            if (pending[job.first] != kParts || x.seq > seq) return false;
+            if (x.seq == seq && x.layer == layer && std::find(ids, ids + count, x.e) != ids + count) return false;
+            x = Slot{};
+            return true;
+        }), q.end());
+    }
     /// The stashed bytes of (layer, e) for call `seq` (waits for a running read), or null.
     const uint8_t* take(int64_t layer, int32_t e, int64_t seq) {
         std::unique_lock<std::mutex> lk(mu);
@@ -418,6 +432,7 @@ struct Gpu {
     cudaStream_t s = nullptr;
     void *d_meta = nullptr;            ///< run(): grouped-launch metadata (device side of h_meta)
     uint8_t* h_meta = nullptr;         ///< pinned staging for it
+    int32_t* routes = nullptr; // pinned IDs, one verify batch
     uint8_t* h_fstage = nullptr;       ///< run(): file-tier misses read here (pinned), then DMA'd (kMaxFg blobs)
     uint8_t* h_cpu_promo = nullptr;    ///< run(): pinned bounce for CPU-computed expert promotion to VRAM
     void *d_x = nullptr, *d_xq = nullptr, *d_parts = nullptr, *d_grp_ptr = nullptr, *d_grp_start = nullptr,
@@ -434,6 +449,7 @@ struct Gpu {
     mutable uint32_t* h_recent_freq = nullptr;   ///< pinned host bounce for s_telemetry
     mutable size_t h_recent_freq_cap = 0;
     mutable std::vector<uint32_t> h_recent_last;
+    std::vector<uint64_t> direct_ptrs; // mirror for exclusive VRAM/RAM swaps
     std::vector<uint8_t> direct_layers; ///< 0 = incomplete, 1 = all VRAM, 2 = VRAM + mapped RAM
     cudaEvent_t ev[4] = {};
     void* d_pf = nullptr;         ///< kMaxPf staging slots, one expert blob each
@@ -541,6 +557,7 @@ struct Gpu {
             if (g) cudaGraphExecDestroy(g);
         void* bufs[] = {d_x, d_xq, d_parts, d_grp_ptr, d_grp_start, d_ngroups, d_ent_dst, d_ent_tok, d_scratch,
                         d_stage, d_pf, d_meta, d_exp_ptr, d_recent_freq};
+        if (routes) cudaFreeHost(routes);
         if (h_meta) cudaFreeHost(h_meta);
         if (h_fstage) cudaFreeHost(h_fstage);
         if (h_cpu_promo) cudaFreeHost(h_cpu_promo);
@@ -754,6 +771,7 @@ struct MoeMoeImpl {
     int64_t admitted = 0;
     double pcie_carry = 0.0, pf_carry = 0.0;
     int32_t pf_e[MoeMoeConfig::kMaxPf] = {};
+    int64_t pf_layer = -1;
     int pf_n = 0;                     ///< staging slots the last prefetch() filled
     std::unique_ptr<Gpu> gpu;         ///< null in a CPU-only tier
     std::unique_ptr<RemoteTier> remote;   ///< MoeMoeConfig::remote_device (null = off)
@@ -2049,21 +2067,21 @@ bool IllamaMoeTier::init(const MoeMoeGeom& geom, MoeBlobSource* blobs, const Moe
                            + (size_t) kMaxEnt * (size_t) ((geom.n_ff + 511) & ~511) / 32 * 36;
     gp.d_scratch_bytes = std::max(sc_native, sc_mmvq);
     ck(cudaMalloc(&gp.d_scratch, gp.d_scratch_bytes), "d_scratch");
-    // ILLAMA_D3_DMA_STREAM=1 (default off): gpu_run_n_ex's PCIe site copies on a stream of their own (Gpu::s_dn), into
-    // two banks of staging slots.  ILLAMA_D3_STAGE_SLOTS=N: the d_stage slots (default kMaxParts, 2 * kMaxParts with
+    // Hybrid and mixed batches use a separate copy stream by default, with
+    // two banks of staging slots.  ILLAMA_D3_STAGE_SLOTS=N: the d_stage slots (default kMaxParts, split evenly with
     // the stream on); d_stage holds max(kMaxParts, N) blobs, and gpu_run (and the stream-off path) use the first
     // kMaxParts as before.
     {
         const char* dn = std::getenv("ILLAMA_D3_DMA_STREAM");
-        const bool dn_on = dn && dn[0] == '1';
+        const bool dn_on = dn && *dn ? dn[0] == '1' : (cfg.hybrid_verify || im_->g.per_expert());
         const char* ns = std::getenv("ILLAMA_D3_STAGE_SLOTS");
-        const int want = ns && *ns ? std::max(1, std::atoi(ns)) : (dn_on ? 2 * kMaxParts : kMaxParts);
+        const int want = ns && *ns ? std::max(1, std::atoi(ns)) : kMaxParts;
         gp.n_stage = std::max(kMaxParts, want);
         if (dn_on) {
             gp.d3_bank = std::max(1, std::min(kMaxParts, want / 2));
             ck(cudaStreamCreateWithFlags(&gp.s_dn, cudaStreamNonBlocking), "d3 dma stream");
             for (cudaEvent_t& e : gp.dn_ev) ck(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "d3 dma event");
-            std::fprintf(stderr, "moe_moe: ILLAMA_D3_DMA_STREAM on: %d staging slots, 2 banks x %d\n", gp.n_stage, gp.d3_bank);
+            std::fprintf(stderr, "illama: ILLAMA_D3_DMA_STREAM on: %d staging slots, 2 banks x %d\n", gp.n_stage, gp.d3_bank);
         }
     }
     ck(cudaMalloc(&gp.d_stage, (size_t) gp.n_stage * (size_t) im_->blob), "d_stage");
@@ -2072,6 +2090,7 @@ bool IllamaMoeTier::init(const MoeMoeGeom& geom, MoeBlobSource* blobs, const Moe
     ck(cudaMallocHost(&gp.h_parts, (size_t) kMaxEnt * H4), "h_parts");
     ck(cudaMalloc(&gp.d_meta, kMetaBytes), "d_meta");
     ck(cudaMallocHost((void**) &gp.h_meta, kMetaBytes), "h_meta");
+    ck(cudaMallocHost((void**) &gp.routes, sizeof(int32_t) * kMaxEnt), "routing buffer");
     // ILLAMA_DMA_OVERLAP=1 (slice A, docs/ds4/V41_DECODE_OVERLAP_PLAN.md): a separate stream for the demand copies
     // so a layer's PCIe/file DMA overlaps that layer's resident-expert kernels.  Off by default: unproven until the
     // nsys overlap metric (max concurrent kernels > 1) and repeated forced-token identity both hold.
@@ -2539,6 +2558,8 @@ static void sync_vram_direct_table(MoeMoeImpl& im, int64_t changed_layer = -1) {
                      (long long) uva_ram_mapped);
         std::fflush(stderr);
     }
+    gp.direct_ptrs.resize(total);
+    std::copy(h_ptrs.begin(), h_ptrs.end(), gp.direct_ptrs.begin() + first * NX);
     // Replays read the same device table on a different, non-blocking stream.
     // Never advertise a partial or stale upload as graph-safe.
     if (cudaMemcpyAsync(gp.d_exp_ptr + first * NX, h_ptrs.data(), h_ptrs.size() * sizeof(uint64_t),
@@ -3018,13 +3039,40 @@ void IllamaMoeTier::spec_read(int64_t layer, const int32_t* ids, int n, bool d3)
 #endif
 }
 
+void IllamaMoeTier::prefetch_rows(int64_t layer, const int32_t* predictions, int rows, int max_slots) {
+    constexpr int width = MoeMoeConfig::kPredW;
+    if (!predictions || rows <= 0 || rows > kMaxMulti || max_slots <= 0) return;
+    struct Candidate { int32_t id; int score; int rank; };
+    Candidate candidates[kMaxMulti * width];
+    int count = 0;
+    for (int rank = 0; rank < width; ++rank) {
+        for (int row = 0; row < rows; ++row) {
+            const auto e = predictions[row * width + rank];
+            if (e < 0 || e >= im_->g.n_experts) continue;
+            int i = 0;
+            while (i < count && candidates[i].id != e) ++i;
+            if (i == count) candidates[count++] = {e, 0, rank};
+            candidates[i].score += width - rank;
+        }
+    }
+    std::sort(candidates, candidates + count, [](const Candidate& a, const Candidate& b) {
+        if (a.score != b.score) return a.score > b.score;
+        return a.rank != b.rank ? a.rank < b.rank : a.id < b.id;
+    });
+    int32_t ranked[kMaxMulti * width];
+    for (int i = 0; i < count; ++i) ranked[i] = candidates[i].id;
+    prefetch_multi(layer, ranked, count, max_slots);
+}
+
 void IllamaMoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int max_slots) {
-    im_->pf_n = 0;
+    if (im_->pf_layer != layer) im_->pf_n = 0;
+    im_->pf_layer = layer;
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->gpu || im_->cfg.cpu_only || im_->cfg.no_cache || !im_->gpu->cache) return;
     if (!ids || n <= 0 || max_slots <= 0 || !im_->g.routed(layer)) return;
     Gpu& gp = *im_->gpu;
     if (!gp.s_pf || !gp.d_pf) return;   // allocated with pf_b > 0 (the decode default)
+    const int prior = im_->pf_n;
     const int nb = std::min(max_slots, (int) MoeMoeConfig::kMaxPf);
     for (int i = 0; i < n && im_->pf_n < nb; ++i) {
         const int32_t e = ids[i];
@@ -3039,14 +3087,15 @@ void IllamaMoeTier::prefetch_multi(int64_t layer, const int32_t* ids, int n, int
                            (size_t) im_->bl[(size_t) im_->g.cls(layer, e)], cudaMemcpyHostToDevice, gp.s_pf), "prefetch dma");
         im_->pf_e[im_->pf_n++] = e;
     }
-    if (im_->pf_n > 0) ck(cudaEventRecord(gp.ev_pf, gp.s_pf), "record prefetch");
-    im_->st.prefetch_issued += im_->pf_n;
+    if (im_->pf_n > prior) ck(cudaEventRecord(gp.ev_pf, gp.s_pf), "record prefetch");
+    im_->st.prefetch_issued += im_->pf_n - prior;
 #else
     (void) layer; (void) ids; (void) n; (void) max_slots;
 #endif
 }
 
 void IllamaMoeTier::prefetch(int64_t layer, const int32_t* top16, int n) {
+    im_->pf_layer = layer;
     im_->pf_n = 0;
 #if defined(ILLAMA_MOE_CUDA)
     if (!im_->gpu || im_->cfg.cpu_only || im_->cfg.pf_b <= 0 || im_->cfg.no_cache || !im_->gpu->cache) return;
@@ -3353,13 +3402,14 @@ bool gpu_run(MoeMoeImpl& im, int64_t layer, const int32_t* ids6, const float* w6
     // ---- split the routed experts: resident, prefetched (also computed on the GPU), CPU, PCIe ----
     int32_t hit_i[kMaxParts], cpu_i[kMaxParts], pcie_i[kMaxParts], slot_i[kMaxParts] = {};
     unsigned long long pf_ptr[kMaxParts] = {};
+    if (gp.spec) gp.spec->prune(layer, im.run_seq, ids6, (int) K);
     int nh = 0, nc = 0, np = 0, npf_hit = 0;
     for (int64_t k = 0; k < K; ++k) {
         const int32_t e = ids6[k];
         const int32_t s = (gp.cache && !im.cfg.no_cache) ? gp.cache->slot_of(layer, e) : -1;
         slot_i[k] = s;
         int pf_at = -1;
-        for (int j = 0; j < im.pf_n && s < 0; ++j)
+        for (int j = 0; im.pf_layer == layer && j < im.pf_n && s < 0; ++j)
             if (im.pf_e[j] == e) pf_at = j;
         if (s >= 0) {
             hit_i[nh++] = (int32_t) k;
@@ -4199,7 +4249,7 @@ bool gpu_run_n(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, const 
         const int32_t e = ue[u];
         const int32_t sl = (gp.cache && !im.cfg.no_cache) ? gp.cache->slot_of(layer, e) : -1;
         int pf_at = -1;
-        for (int j = 0; j < im.pf_n && sl < 0; ++j)
+        for (int j = 0; im.pf_layer == layer && j < im.pf_n && sl < 0; ++j)
             if (im.pf_e[j] == e) pf_at = j;
         if (sl >= 0) {
             cls[u] = HIT;
@@ -4360,7 +4410,7 @@ bool gpu_run_n(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, const 
 /// `out_dev == nullptr` = the host sum into `out`.  Q2_0-native classes batch too: their CPU jobs read a per-token
 /// ActQ (act_quant_any), the rest a native act slot.
 bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, const float* w,
-                  const float* x_host, float* out, void* out_dev) {
+                  const float* x_host, float* out, void* out_dev, const float* x_dev = nullptr, const float* w_dev = nullptr) {
     Gpu& gp = *im.gpu;
     const int64_t H = im.g.n_embd;
     const int64_t K = im.g.top_k;
@@ -4388,6 +4438,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     const int64_t NXF = im.g.n_experts;
     if (im.recent_freq.empty() && NXF > 0) im.recent_freq.assign((size_t) (im.g.n_layers * NXF), 0);
     int32_t ue[kMaxEnt], ent_u[kMaxEnt];
+    int priority[kMaxEnt] = {};
     int nu = 0;
     for (int j = 0; j < NE; ++j) {
         if (ids[j] >= 0 && ids[j] < NXF) ++im.recent_freq[(size_t) (layer * NXF + ids[j])];
@@ -4396,6 +4447,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             if (ue[i] == ids[j]) u = i;
         if (u < 0) { u = nu; ue[nu++] = ids[j]; }
         ent_u[j] = u;
+        priority[u] += (int) K - j % (int) K;
     }
     // ---- classify: resident slot / prefetch staging / miss ----
     enum { HIT = 0, PCIE = 1, CPU = 2, FILEG = 3 };   // FILEG: a file-tier miss read to pinned staging, run on the card
@@ -4408,12 +4460,17 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
         const int32_t e = ue[u];
         const int32_t sl = (gp.cache && !im.cfg.no_cache) ? gp.cache->slot_of(layer, e) : -1;
         int pf_at = -1;
-        for (int j = 0; j < im.pf_n && sl < 0; ++j)
+        for (int j = 0; im.pf_layer == layer && j < im.pf_n && sl < 0; ++j)
             if (im.pf_e[j] == e) pf_at = j;
         if (sl >= 0) { cls[u] = HIT; dptr[u] = (unsigned long long) gp.cache->device_slot(sl); }
         else if (pf_at >= 0) { cls[u] = HIT; from_pf[u] = true; dptr[u] = (unsigned long long) gp.d_pf + (size_t) pf_at * (size_t) B; ++npf; }
         else { cls[u] = CPU; miss[nmiss++] = u; }
     }
+    if (gp.spec) gp.spec->prune(layer, im.run_seq, ue, nu);
+    // Budget loops consume from the end. Recency still takes precedence.
+    if (nt > 1) std::sort(miss, miss + nmiss, [&](int a, int b) {
+        return priority[a] == priority[b] ? a > b : priority[a] < priority[b];
+    });
     // ---- the PCIe share of the distinct misses (same budget rule as gpu_run) ----
     int np = 0;
     {
@@ -4466,8 +4523,12 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     static const bool file_gpu = !(std::getenv("ILLAMA_FILE_GPU") && std::getenv("ILLAMA_FILE_GPU")[0] == '0');
     int fg_u[kMaxFg], nfg = 0;
     if (file_gpu) {
-        for (int u = 0; u < nu; ++u)
-            if (cls[u] == CPU && !gp.arena.ptr(layer, ue[u]) && nfg < kMaxFg) { cls[u] = FILEG; fg_u[nfg++] = u; }   // h_fstage: kMaxFg blobs
+        for (int i = nmiss - 1; i >= 0 && nfg < kMaxFg; --i) {
+            const int u = miss[i];
+            if (cls[u] != CPU || gp.arena.ptr(layer, ue[u])) continue;
+            cls[u] = FILEG;
+            fg_u[nfg++] = u;
+        }
     }
     // arena_adapt (as gpu_run): every lookup is a use; each FILEG blob is read STRAIGHT into the arena slot of the
     // layer's least-recently-used arena expert not routed now (its slot big enough) - the DMA then sources it there,
@@ -4538,16 +4599,24 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
     // ILLAMA_D3_DMA_STREAM: the cross-call barrier.  Older work still queued on `s` (a gpu_run decode that skipped its
     // layer sync, its FILEG staging, ...) may read d_stage or the victim / arena slots this call's copies write: the
     // copy stream waits for all of it ONCE here, so this call's copies overlap only this call's own work below.
-    const bool dn = gp.s_dn != nullptr;
+    const bool dn = gp.s_dn != nullptr && (np > 0 || nfg > 0);
     const cudaStream_t cs = dn ? gp.s_dn : gp.s;   // the PCIe site's copies
     if (dn) {
         ck(cudaEventRecord(gp.dn_ev[0], gp.s), "d3 dn barrier record");
         ck(cudaStreamWaitEvent(gp.s_dn, gp.dn_ev[0], 0), "d3 dn barrier wait");
     }
     // ---- activations: q8_1 rows for the card (one per token); the pool's per-class quant runs with its jobs ----
-    std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
-    ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
-    quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);   // > 8 rows: 8 per quantizer call
+    if (x_dev) {
+        quantize_rows_q8_1(x_dev, gp.d_xq, H, nt, gp.s);
+        if (std::find(cls, cls + nu, CPU) != cls + nu) {
+            ck(cudaMemcpyAsync(gp.h_x, x_dev, (size_t) nt * H * sizeof(float), cudaMemcpyDeviceToHost, gp.s), "CPU input");
+            ck(cudaStreamSynchronize(gp.s), "CPU input ready");
+        }
+    } else {
+        std::memcpy(gp.h_x, x_host, (size_t) nt * (size_t) H * 4);
+        ck(cudaMemcpyAsync(gp.d_x, gp.h_x, (size_t) nt * (size_t) H * 4, cudaMemcpyHostToDevice, gp.s), "x h2d");
+        quantize_rows_q8_1((const float*) gp.d_x, gp.d_xq, H, nt, gp.s);
+    }
     if (npf > 0) ck(cudaStreamWaitEvent(gp.s, gp.ev_pf, 0), "wait prefetch");
     xmark(1);
     // ---- one grouped launch per (site, class); groups = distinct experts, entries = the tokens routing to them ----
@@ -4659,23 +4728,32 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             bank_read[bank] = true;
         }
     };
+    // Keep the staging cursor across RAM and file launches. All metadata
+    // still indexes the original (row, route), including repeated experts.
+    int si = 0;
     auto launch_site = [&](int want) {
+        const bool transfer = want != HIT;
         bool used[kMaxEnt] = {};
-        auto in_site = [&](int u) { return cls[u] == want || (want == PCIE && cls[u] == FILEG); };
+        auto in_site = [&](int u) { return cls[u] == want; };
         int left = 0;
         for (int u = 0; u < nu; ++u) if (in_site(u)) ++left;
-        int si = 0;   // the next d_stage slot (of the current bank)
+
         while (left > 0) {
             int c = -1;
-            for (int u = 0; u < nu && c < 0; ++u)
+            const int count = transfer ? nmiss : nu;
+            auto index = [&](int i) { return transfer ? miss[nmiss - 1 - i] : i; };
+            for (int i = 0; i < count && c < 0; ++i) {
+                const int u = index(i);
                 if (!used[u] && in_site(u)) c = im.g.cls(layer, ue[u]);
+            }
             if (c < 0) break;
             std::vector<unsigned long long> ptr;
             std::vector<int32_t> start, dst, tok;
-            for (int u = 0; u < nu; ++u) {
+            for (int i = 0; i < count; ++i) {
+                const int u = index(i);
                 if (used[u] || !in_site(u) || im.g.cls(layer, ue[u]) != c) continue;
                 used[u] = true; --left;
-                if (want == PCIE) {
+                if (transfer) {
                     const int32_t e = ue[u];
                     const int64_t BL = BLX(e);
                     const uint8_t* src = gp.arena.ptr(layer, e);
@@ -4726,7 +4804,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
                 for (int j = 0; j < NE; ++j)
                     if (ent_u[j] == u) { dst.push_back(j); tok.push_back(j / (int) K); }
             }
-            if (want == PCIE) pcie_launch(c, ptr, start, dst, tok);
+            if (transfer) pcie_launch(c, ptr, start, dst, tok);
             else launch_group(c, ptr, start, dst, tok);
         }
     };
@@ -4752,16 +4830,15 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
             lru_old[n_lru] = v; lru_dem[n_lru] = dem; lru_new[n_lru++] = e;
         }
     }
+    // Start RAM copies while the file readers are still running.
+    launch_site(PCIE);
     if (nfg > 0) {   // the file-tier blobs must be home before their DMAs are queued
         if (nfr > 0) gp.rpool->wait();
         im.st.file_tier += nfg;
         im.st.file_ms += now_ms() - tfg;
+        launch_site(FILEG);
     }
-    launch_site(PCIE);
-    if (dn) {   // belt and braces: `s` has waited on every PCIe-site copy, so the sync that ends this call covers s_dn
-        ck(cudaEventRecord(gp.dn_ev[1], gp.s_dn), "d3 dn tail record");
-        ck(cudaStreamWaitEvent(gp.s, gp.dn_ev[1], 0), "d3 dn tail wait");
-    }
+    // Every nonempty transfer group enqueued its completion wait in pcie_launch.
     // stashed FILEG blobs -> their arena_adapt victim slots, on the CPU while the card runs the DMAs (both only read
     // the stash slot; the slot is not reissued before this call has returned)
     for (int b = 0; b < nfg; ++b)
@@ -4823,13 +4900,24 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
         im.pool->run_split_multi_native(im.fl[(size_t) im.g.cls(layer, ue[0])], im.jobs.data(), nj);
         st.cpu_ms = now_ms() - c0;
     }
+    // An exclusive promotion exchanges two existing addresses. Queue the
+    // revised row behind the DMA events and reuse the sum's completion fence.
+    // Partial mappings and non-exclusive moves still need a full row rebuild.
+    const bool swapped = n_lru > 0 && gp.d_exp_ptr && (size_t) layer < gp.direct_layers.size() &&
+        gp.direct_layers[(size_t) layer] == 2 && std::all_of(lru_dem, lru_dem + n_lru, [](int slot) { return slot >= 0; });
+    if (swapped) {
+        uint64_t* row = gp.direct_ptrs.data() + layer * NXL;
+        for (int i = 0; i < n_lru; ++i) std::swap(row[lru_new[i]], row[lru_old[i]]);
+        ck(cudaMemcpyAsync(gp.d_exp_ptr + layer * NXL, row, (size_t) NXL * sizeof(uint64_t),
+                           cudaMemcpyHostToDevice, gp.s), "verify pointer swaps");
+    }
     xmark(4);
     if (out_dev) {
         // ---- the weighted sum on the card, per token (as run_to_dev): the pool's rows go up into their
         // routing-index rows of d_parts, the pass's weights through the metadata block, and decode_rows_sum
         // adds one token's K rows in double - the host loop, bit for bit. ----
         for (int j = 0; j < NE; ++j) {
-            if (w[j] == 0.0f) continue;
+            if (w && w[j] == 0.0f) continue;
             if (cls[ent_u[j]] != CPU) continue;
             float* hrow = (float*) gp.h_parts + (size_t) j * (size_t) H;
             std::memcpy(hrow, im.parts_n.data() + (size_t) j * (size_t) H, (size_t) H * 4);
@@ -4838,13 +4926,13 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
         }
         const size_t o_w = 0;   // [0, kMetaW): the pass's weights (NE <= kMaxEnt floats); the launches' metadata sits above
         static_assert(sizeof(float) * kMaxEnt <= 1024, "the weights must fit below kMetaW");
-        std::memcpy(gp.h_meta + o_w, w, sizeof(float) * (size_t) NE);
-        ck(cudaMemcpyAsync((uint8_t*) gp.d_meta + o_w, gp.h_meta + o_w, sizeof(float) * (size_t) NE, cudaMemcpyHostToDevice,
-                           gp.s), "sum weights");
-        for (int t = 0; t < nt; ++t)
-            illama::kernels::decode_rows_sum((const float*) gp.d_parts + (size_t) t * (size_t) K * (size_t) H,
-                                             (const float*) ((uint8_t*) gp.d_meta + o_w) + (size_t) t * (size_t) K,
-                                             (int) K, H, (float*) out_dev + (size_t) t * (size_t) H, gp.s);
+        if (!w_dev) {
+            std::memcpy(gp.h_meta + o_w, w, sizeof(float) * (size_t) NE);
+            ck(cudaMemcpyAsync((uint8_t*) gp.d_meta + o_w, gp.h_meta + o_w, sizeof(float) * (size_t) NE,
+                               cudaMemcpyHostToDevice, gp.s), "sum weights");
+            w_dev = (const float*) ((uint8_t*) gp.d_meta + o_w);
+        }
+        illama::kernels::decode_batch_sum((const float*) gp.d_parts, w_dev, (int) K, H, nt, (float*) out_dev, gp.s);
         ck(cudaStreamSynchronize(gp.s), "sum sync");
     } else {
         ck(cudaMemcpyAsync(gp.h_parts, gp.d_parts, (size_t) NE * (size_t) H * 4, cudaMemcpyDeviceToHost, gp.s), "d2h parts");
@@ -4907,7 +4995,7 @@ bool gpu_run_n_ex(MoeMoeImpl& im, int64_t layer, int nt, const int32_t* ids, con
         }
     }
     // The next single-token replay uses the same device table after a swap.
-    if (n_lru > 0 && !im.g.per_expert()) sync_vram_direct_table(im, layer);
+    if (n_lru > 0 && !swapped && !im.g.per_expert()) sync_vram_direct_table(im, layer);
     // ---- admission of the distinct misses (the pre-LRU rule; uniform blob sizes only) ----
     if (!lru && gp.cache && !im.cfg.no_cache && !im.mixed_sizes) {
         for (int u = 0; u < nu; ++u) {
@@ -6144,8 +6232,19 @@ bool IllamaMoeTier::run_cuda_stream(int64_t layer, int nt, const float* dev_x, c
         }
         return true;
     }
-    // Hybrid / multi-token path: keep dev_x and dev_out on GPU; copy only small ids/wts off caller's stream.
+    // Outside graph capture, grouped verify only needs the routing IDs on the host.
     cudaStream_t cs = (cudaStream_t) stream;
+    if (nt > 1 && nt <= kMaxMulti && K <= kMaxParts && !im_->remote && im_->pool &&
+        (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < gp.direct_layers.size() &&
+                                gp.direct_layers[(size_t) layer] != 1))) {
+        // This fence also makes dev_x and dev_wts visible to the tier stream.
+        // gpu_run_n_ex completes its weighted sum before returning to the caller.
+        const size_t entries = (size_t) nt * K;
+        if (cudaMemcpyAsync(gp.routes, dev_ids, entries * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
+            cudaStreamSynchronize(cs) != cudaSuccess) return false;
+        rebal_count(*im_, layer, gp.routes, entries);
+        return gpu_run_n_ex(*im_, layer, nt, gp.routes, nullptr, nullptr, nullptr, dev_out, dev_x, dev_wts);
+    }
     std::vector<int32_t> h_ids((size_t) nt * (size_t) K);
     std::vector<float>   h_wts((size_t) nt * (size_t) K);
     if (cudaMemcpyAsync(h_ids.data(), dev_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, cs) != cudaSuccess ||
@@ -6186,9 +6285,9 @@ bool IllamaMoeTier::run_multi(int64_t layer, int nt, const int32_t* ids, const f
         return true;
     }
 #if defined(ILLAMA_MOE_CUDA)
-    // Use grouped transfers and LRU admission for mapped stage experts too.
+    // Group both RAM and file misses for hybrid batches.
     if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
-                                 im_->gpu->direct_layers[(size_t) layer] == 2)) {
+                                 im_->gpu->direct_layers[(size_t) layer] != 1)) {
         if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, out, nullptr)) return true;
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
         for (int t = 0; t < nt; ++t)
@@ -6220,7 +6319,7 @@ bool IllamaMoeTier::run_multi_to_dev(int64_t layer, int nt, const int32_t* ids, 
     if (!im_->cfg.cpu_only) {
         const int64_t K = im_->g.top_k, H = im_->g.n_embd;
         if (im_->g.per_expert() || (im_->cfg.hybrid_verify && (size_t) layer < im_->gpu->direct_layers.size() &&
-                                     im_->gpu->direct_layers[(size_t) layer] == 2)) {
+                                     im_->gpu->direct_layers[(size_t) layer] != 1)) {
             if (gpu_run_n_ex(*im_, layer, nt, ids, w, x, nullptr, out_dev)) return true;
             for (int t = 0; t < nt; ++t)   // per-expert fallback (a q2 class): per-token run_to_dev, NOT gpu_run_n
                 if (!run_to_dev(layer, ids + t * K, w + t * K, x + (size_t) t * H,

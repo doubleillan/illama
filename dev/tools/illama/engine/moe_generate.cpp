@@ -991,18 +991,7 @@ int main(int argc, char ** argv) {
             if (pf_now) {
                 pv_pred.resize((size_t) m * 16);
                 if (d.predict_multi(l, pv_pred.data())) {
-                    pv_score.clear();
-                    for (int t = 0; t < m; ++t)
-                        for (int i = 0; i < 16; ++i) {
-                            const int e = pv_pred[(size_t) t * 16 + i];
-                            if (e < 0) continue;
-                            auto it = std::find_if(pv_score.begin(), pv_score.end(), [&](const std::pair<int, int> & p) { return p.first == e; });
-                            if (it == pv_score.end()) pv_score.push_back({ e, 16 - i }); else it->second += 16 - i;
-                        }
-                    std::stable_sort(pv_score.begin(), pv_score.end(), [](const std::pair<int, int> & a, const std::pair<int, int> & b) { return a.second > b.second; });
-                    pv_rank.clear();
-                    for (const auto & p : pv_score) pv_rank.push_back(p.first);
-                    tr.prefetch_multi(l, pv_rank.data(), (int) pv_rank.size(), d3_pf);
+                    tr.prefetch_rows(l, pv_pred.data(), m, d3_pf);
                 }
             }
             // D3 speculative NVMe reads (ILLAMA_D3_SPEC=n, default 0 = off; ILLAMA_D3_SPEC_AHEAD=k, default 2): the

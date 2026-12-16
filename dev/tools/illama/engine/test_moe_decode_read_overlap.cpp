@@ -121,6 +121,31 @@ int main()try {
         src.fail_expert=-1;
         // A failed direct read may have partially overwritten an unpublished victim; destroy this tier.
     }
+    // Shared routes in two rows must consume a single staged copy. The second
+    // prediction extends the first while its DMA may still be in flight.
+    {
+        const int32_t ids[]={2,3,4,5, 5,4,2,3};
+        const int32_t more[]={2,3,3};
+        std::vector<float> rows=x, w(weights.begin(),weights.end());
+        rows.insert(rows.end(),x.begin(),x.end());
+        w.insert(w.end(),weights.begin(),weights.end());
+        std::vector<float> expected(512),actual(512);
+        auto cfg=config(false);cfg.pf_b=2;cfg.tier_batch_pcie=1;
+        IllamaMoeTier tier;
+        check(tier.init(g,&src,cfg,err),err.c_str());
+        check(tier.seed_from_ranked(rank,err),err.c_str());
+        check(tier.run_multi(0,2,ids,w.data(),rows.data(),expected.data()),"verify baseline");
+        tier.reset_stats();
+        std::array<int32_t,2*MoeMoeConfig::kPredW> predictions;
+        predictions.fill(-1);
+        predictions[0]=5; predictions[1]=2; predictions[MoeMoeConfig::kPredW]=2;
+        tier.prefetch_rows(0,predictions.data(),2,1);
+        tier.prefetch_multi(0,more,3,2);
+        check(tier.stats().prefetch_issued==2,"duplicate prediction DMA");
+        check(tier.run_multi(0,2,ids,w.data(),rows.data(),actual.data()),"verify prefetched");
+        check(tier.stats().prefetched_useful==2,"verify did not reuse both predictions");
+        check(expected==actual,"verify order changed output");
+    }
     std::printf("PASS %d decode overlap checks (mode=%s)\n",checks,
                 std::getenv("ILLAMA_DECODE_READ_OVERLAP")?std::getenv("ILLAMA_DECODE_READ_OVERLAP"):"default");
     return 0;

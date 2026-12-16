@@ -476,6 +476,8 @@ public:
     /// VRAM-resident nor outside the arena are DMA'd into the prefetch slots on the prefetch stream; run_multi_to_dev
     /// computes a routed one from its slot (a hit).  Independent of pf_b.  A hint only: results do not depend on it.
     void prefetch_multi(int64_t layer, const int32_t* ids, int n, int max_slots);
+    // Merge rows of kPredW ordered hints before issuing any transfers.
+    void prefetch_rows(int64_t layer, const int32_t* predictions, int rows, int max_slots);
     /// Decode file-tier readahead: for the predicted experts of `layer` that are neither VRAM-resident nor in the RAM
     /// arena, ask the kernel to read their bytes into the page cache now (posix_fadvise WILLNEED), so the tier's
     /// buffered read later is a page-cache copy.  The SSD is otherwise idle in decode, so a wrong guess costs ~nothing.

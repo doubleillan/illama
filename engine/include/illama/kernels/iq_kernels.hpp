@@ -76,6 +76,7 @@ void weighted_rows_sum(const float* parts, const float* w, int K, int64_t H, int
 /// One decode token's top-k mix on the card: out[i] = sum_k w[k] * parts[k * H + i] in double, k in order (== the
 /// tier's host loop bit for bit); w[k] == 0 skips row k.
 void decode_rows_sum(const float* parts, const float* w, int K, int64_t H, float* out, void* stream);
+void decode_batch_sum(const float* parts, const float* w, int K, int64_t H, int rows, float* out, void* stream);
 /// Device-side grouped-launch metadata builder for 100% VRAM-resident MoE layers (zero CPU sync, CUDA Graph safe).
 void moe_fill_vram_meta(const uint64_t* layer_ptrs, const int32_t* d_ids, int nt, int K, int NX,
                         unsigned long long* d_ptr, int32_t* d_start, int32_t* d_ng,

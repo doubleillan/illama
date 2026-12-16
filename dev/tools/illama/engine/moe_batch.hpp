@@ -163,18 +163,7 @@ private:
             if (pf) {
                 pred_.resize((size_t) m * 16);
                 if (d_.predict_multi(l, pred_.data())) {
-                    score_.clear();
-                    for (int t = 0; t < m; ++t)
-                        for (int i = 0; i < 16; ++i) {
-                            const int e = pred_[(size_t) t * 16 + i];
-                            if (e < 0) continue;
-                            auto it = std::find_if(score_.begin(), score_.end(), [&](const std::pair<int, int> & p) { return p.first == e; });
-                            if (it == score_.end()) score_.push_back({ e, 16 - i }); else it->second += 16 - i;
-                        }
-                    std::stable_sort(score_.begin(), score_.end(), [](const std::pair<int, int> & a, const std::pair<int, int> & b) { return a.second > b.second; });
-                    rank_.clear();
-                    for (const auto & p : score_) rank_.push_back(p.first);
-                    t_.prefetch_multi(l, rank_.data(), (int) rank_.size(), d3_pf);
+                    t_.prefetch_rows(l, pred_.data(), m, d3_pf);
                 }
             }
             const double ta0 = now();
@@ -204,9 +193,8 @@ private:
     IllamaMoeTier & t_;
     bool force_ref_ = false;
     std::vector<std::pair<int, int>> groups_;
-    std::vector<int> tids_, ids_, pred_, rank_;
+    std::vector<int> tids_, ids_, pred_;
     std::vector<float> w_, routed_;
-    std::vector<std::pair<int, int>> score_;
     long windows_ = 0, rows_ = 0;
     double ms_all_ = 0, ms_dense_ = 0, ms_tier_ = 0, ms_logits_ = 0, ms_pred_ = 0, ms_attn_ = 0, ms_fin_ = 0;
 };

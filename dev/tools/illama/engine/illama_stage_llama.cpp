@@ -415,12 +415,13 @@ public:
             require(fb->open(err), "mixed-quant MoeFileBlobs open failed: " + err);
             moe_geom_ = fb->geom();
             moe_blobs_ = std::move(fb);
-            llama_model_set_moe_ext(model_, &Llama::moe_ext_dispatch, this);
         } else if (use_uniform_moe_tier_) {
             std::string err;
             auto gb = std::make_unique<illama::moe::MoeGgufBlobs>(moe_geom_, path_);
             require(gb->open(err), "uniform-quant MoeGgufBlobs open failed: " + err);
             moe_blobs_ = std::move(gb);
+        }
+        if (moe_blobs_) {
             llama_model_set_moe_ext(model_, &Llama::moe_ext_dispatch, this);
 #ifdef GGML_USE_CUDA
             // Register before context reservation. A stage pinned to one GPU owns
@@ -1922,6 +1923,7 @@ bool serve_moe_seed_and_report(void * handle, llama_context * ctx, const char * 
     illama::moe::MoeMoeConfig mcfg;
     mcfg.cuda_device = 0;
     mcfg.vram_lru = true;
+    mcfg.hybrid_verify = true;
     mcfg.arena_skip_resident = true;
     mcfg.ranked_residency = true;
     mcfg.arena_adapt = true;

@@ -776,15 +776,17 @@ struct Stage {
         struct Busy { Stage & s; int n; std::chrono::steady_clock::time_point t = std::chrono::steady_clock::now();
             ~Busy() { s.busy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); s.busy_tokens += n; } } busy{*this, n};
         hidden.assign(draft ? (size_t)n*3*dense->geom().n_embd : 0,0);
+        const bool verify = !options.cpu && !prefix && n > 1 && n <= std::max(options.draft_max + 1, 8) &&
+                            n <= IllamaMoeTier::kMaxMulti && !std::getenv("ILLAMA_DEC_HOSTSUM");
         // Decode can change VRAM/arena residency. Discard prompt prestage,
         // transcode copies, and the prefill graph buffer before entering decode.
-        if (n == 1 && chunk_live) {
+        if ((n == 1 || verify) && chunk_live) {
             tier->release_chunk();
             dense->release_pass();
             chunk_live = false;
         }
         // Layer-rotation -> decode: release temporary rotation group and restore ranked hot experts into VRAM.
-        if (n == 1 && rotate_active && !options.cpu) {
+        if ((n == 1 || verify) && rotate_active && !options.cpu) {
             rotate_active = false;
             const auto t_res = std::chrono::steady_clock::now();
             dense->release_pass();
@@ -809,7 +811,7 @@ struct Stage {
         } else {
             illama_profile::timed("memory_plan_ms",[&]{fit_ram(n);fit_pass(n,pos);});
         }
-        if (n > 1) chunk_live = true;
+        if (n > 1 && !verify) chunk_live = true;
         const int D = (int) dense->geom().n_embd, K = (int) dense->geom().n_used;
         // GPU tier: the experts' weighted sums go straight into the dense half's routed rows (no host round trip per
         // layer).  ILLAMA_DEC_HOSTSUM=1: through the host as before.
@@ -841,6 +843,10 @@ struct Stage {
         }
         require(illama_profile::timed("begin_ms",[&]{return continued ? dense->begin_batch_continued(tids.data(),n,pos) : dense->begin_batch(tids.data(),n,pos);}),dense->last_error());
         std::vector<float> routed(rdev ? 0 : (size_t) n * D);
+        static const int pf = std::getenv("ILLAMA_D3_PF") ? std::atoi(std::getenv("ILLAMA_D3_PF")) : 1;
+        std::vector<int> hints;
+        if (verify && rdev && pf > 0 && tier->arena_experts() > 0 && !tier->config().no_cache)
+            hints.resize((size_t) n * MoeMoeConfig::kPredW);
         auto run_layer = [&](int l) {
             if(draft && l>=dense->geom().n_layer-3) {
                 std::vector<float> states;require(dense->read_state_cols(0,n,states),dense->last_error());
@@ -849,6 +855,8 @@ struct Stage {
                     hidden[((size_t)t*3+j)*D+d]+=states[((size_t)t*hc+h)*D+d]/hc;
             }
             const bool kv_only = prefix && l == cut_layer;
+            if (!hints.empty() && dense->predict_multi(l, hints.data()))
+                tier->prefetch_rows(l, hints.data(), n, pf);
             for (int c = 0; c < n; c += options.span) {
                 const int count = std::min(options.span, n - c);
                 require(kv_only ? dense->attn_router_span_kv(l, c, count) : dense->attn_router_span(l, c, count), dense->last_error());
@@ -856,6 +864,7 @@ struct Stage {
             if (on_cache) on_cache(l, kv_only);
             if (kv_only) return;
             if (rdev) require(n == 1 ? tier->run_to_dev(l, dense->batch_ids(), dense->batch_wts(), dense->batch_fn(), rdev)
+                                     : verify ? tier->run_multi_to_dev(l, n, dense->batch_ids(), dense->batch_wts(), dense->batch_fn(), rdev)
                                      : tier->run_chunk_dev(l, n, dense->batch_ids(), dense->batch_wts(), dense->batch_fn(), rdev),
                               "expert computation failed");
             else {
